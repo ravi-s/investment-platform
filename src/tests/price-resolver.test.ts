@@ -1,0 +1,341 @@
+
+import Database from "better-sqlite3";
+import {
+    afterAll,
+    beforeAll,
+    beforeEach,
+    describe,
+    expect,
+    it,
+} from "vitest";
+
+import { runMigrations } from "../db/migration-runner.js";
+import { MarketPriceRepository } from "../repositories/market-price.js";
+import { MutualFundNavRepository } from "../repositories/mutual-fund-nav.repository.js";
+import { PriceResolver } from "../services/price-resolver.js";
+
+describe("PriceResolver", () => {
+    let testDb: Database.Database;
+    let resolver: PriceResolver;
+    let marketPriceRepository: MarketPriceRepository;
+    let navRepository: MutualFundNavRepository;
+
+    let equitySecurityId: number;
+    let etfSecurityId: number;
+    let mutualFundSecurityId: number;
+    let otherEquitySecurityId: number;
+    let nseExchangeId: number;
+
+    let equityListingId: number;
+    let etfListingId: number;
+    let otherEquityListingId: number;
+
+    function createSecurity(
+        name: string,
+        isin: string,
+        assetType: "EQUITY" | "ETF" | "MUTUAL_FUND",
+    ): number {
+        const result = testDb
+            .prepare(`
+                INSERT INTO securities (name, isin, asset_type)
+                VALUES (?, ?, ?)
+            `)
+            .run(name, isin, assetType);
+
+        return Number(result.lastInsertRowid);
+    }
+
+    function createListing(
+        securityId: number,
+        symbol: string,
+    ): number {
+        const result = testDb
+            .prepare(`
+                INSERT INTO listings (security_id, exchange_id, symbol)
+                VALUES (?, ?, ?)
+            `)
+            .run(securityId, nseExchangeId, symbol);
+
+        return Number(result.lastInsertRowid);
+    }
+
+    beforeAll(() => {
+        testDb = new Database(":memory:");
+        testDb.pragma("foreign_keys = ON");
+
+        runMigrations(testDb);
+
+        const exchange = testDb
+            .prepare(`
+                SELECT id
+                FROM exchanges
+                WHERE code = 'NSE'
+            `)
+            .get() as { id: number } | undefined;
+
+        if (!exchange) {
+            throw new Error("NSE exchange fixture not found");
+        }
+
+        nseExchangeId = exchange.id;
+
+        equitySecurityId = createSecurity(
+            "Test Equity",
+            "TESTEQ0000001",
+            "EQUITY",
+        );
+
+        etfSecurityId = createSecurity(
+            "Test ETF",
+            "TESTETF000001",
+            "ETF",
+        );
+
+        mutualFundSecurityId = createSecurity(
+            "Test Mutual Fund",
+            "TESTMF0000001",
+            "MUTUAL_FUND",
+        );
+
+        otherEquitySecurityId = createSecurity(
+            "Other Equity",
+            "TESTEQ0000002",
+            "EQUITY",
+        );
+
+        equityListingId = createListing(
+            equitySecurityId,
+            "TESTEQ",
+        );
+
+        etfListingId = createListing(
+            etfSecurityId,
+            "TESTETF",
+        );
+
+        otherEquityListingId = createListing(
+            otherEquitySecurityId,
+            "OTHEREQ",
+        );
+
+        marketPriceRepository = new MarketPriceRepository(testDb);
+        navRepository = new MutualFundNavRepository(testDb);
+        resolver = new PriceResolver(testDb);
+    });
+
+    afterAll(() => {
+        testDb.close();
+    });
+
+    beforeEach(() => {
+        testDb.prepare("DELETE FROM market_prices").run();
+        testDb.prepare("DELETE FROM mutual_fund_navs").run();
+    });
+
+    describe("EQUITY resolution", () => {
+        it("uses the latest closing price on or before the valuation date", () => {
+            marketPriceRepository.create(
+                equityListingId,
+                "2026-06-10",
+                100,
+            );
+
+            marketPriceRepository.create(
+                equityListingId,
+                "2026-06-15",
+                105,
+            );
+
+            marketPriceRepository.create(
+                equityListingId,
+                "2026-06-20",
+                110,
+            );
+
+            const result = resolver.resolve({
+                securityId: equitySecurityId,
+                valuationDate: "2026-06-17",
+                exchangeCode: "NSE",
+            });
+
+            expect(result).toMatchObject({
+                securityId: equitySecurityId,
+                value: 105,
+                effectiveDate: "2026-06-15",
+            });
+        });
+
+        it("includes a closing price recorded on the valuation date", () => {
+            marketPriceRepository.create(
+                equityListingId,
+                "2026-06-17",
+                105,
+            );
+
+            const result = resolver.resolve({
+                securityId: equitySecurityId,
+                valuationDate: "2026-06-17",
+                exchangeCode: "NSE",
+            });
+
+            expect(result).toMatchObject({
+                securityId: equitySecurityId,
+                value: 105,
+                effectiveDate: "2026-06-17",
+            });
+        });
+
+        it("returns undefined when no eligible historical price exists", () => {
+            marketPriceRepository.create(
+                equityListingId,
+                "2026-06-20",
+                110,
+            );
+
+            const result = resolver.resolve({
+                securityId: equitySecurityId,
+                valuationDate: "2026-06-17",
+                exchangeCode: "NSE",
+            });
+
+            expect(result).toBeUndefined();
+        });
+
+        it("does not use prices belonging to another security", () => {
+            marketPriceRepository.create(
+                otherEquityListingId,
+                "2026-06-15",
+                250,
+            );
+
+            const result = resolver.resolve({
+                securityId: equitySecurityId,
+                valuationDate: "2026-06-17",
+                exchangeCode: "NSE",
+            });
+
+            expect(result).toBeUndefined();
+        });
+    });
+
+    describe("ETF resolution", () => {
+        it("uses exchange closing prices for ETFs", () => {
+            marketPriceRepository.create(
+                etfListingId,
+                "2026-06-10",
+                200,
+            );
+
+            marketPriceRepository.create(
+                etfListingId,
+                "2026-06-15",
+                210,
+            );
+
+            const result = resolver.resolve({
+                securityId: etfSecurityId,
+                valuationDate: "2026-06-17",
+                exchangeCode: "NSE",
+            });
+
+            expect(result).toMatchObject({
+                securityId: etfSecurityId,
+                value: 210,
+                effectiveDate: "2026-06-15",
+            });
+        });
+    });
+
+    describe("MUTUAL_FUND resolution", () => {
+        it("uses the latest NAV on or before the valuation date without requiring an exchange", () => {
+            navRepository.create(
+                mutualFundSecurityId,
+                "2026-06-10",
+                100.25,
+                "AMFI",
+                "2026-06-11T06:00:00.000Z",
+            );
+
+            navRepository.create(
+                mutualFundSecurityId,
+                "2026-06-15",
+                102.50,
+                "AMFI",
+                "2026-06-16T06:00:00.000Z",
+            );
+
+            navRepository.create(
+                mutualFundSecurityId,
+                "2026-06-20",
+                105.75,
+                "AMFI",
+                "2026-06-21T06:00:00.000Z",
+            );
+
+            const result = resolver.resolve({
+                securityId: mutualFundSecurityId,
+                valuationDate: "2026-06-17",
+            });
+
+            expect(result).toMatchObject({
+                securityId: mutualFundSecurityId,
+                value: 102.50,
+                effectiveDate: "2026-06-15",
+            });
+        });
+
+        it("returns undefined when no eligible NAV exists", () => {
+            navRepository.create(
+                mutualFundSecurityId,
+                "2026-06-20",
+                105.75,
+                "AMFI",
+                "2026-06-21T06:00:00.000Z",
+            );
+
+            const result = resolver.resolve({
+                securityId: mutualFundSecurityId,
+                valuationDate: "2026-06-17",
+            });
+
+            expect(result).toBeUndefined();
+        });
+    });
+
+    describe("request validation", () => {
+        it("throws when an exchange is not supplied for equity resolution", () => {
+            expect(() =>
+                resolver.resolve({
+                    securityId: equitySecurityId,
+                    valuationDate: "2026-06-17",
+                }),
+            ).toThrow(/exchangeCode is required/);
+        });
+
+        it("throws when an exchange listing does not exist", () => {
+            const securityWithoutListing = createSecurity(
+                "Security Without Listing",
+                "TESTEQ0000003",
+                "EQUITY",
+            );
+
+            expect(() =>
+                resolver.resolve({
+                    securityId: securityWithoutListing,
+                    valuationDate: "2026-06-17",
+                    exchangeCode: "NSE",
+                }),
+            ).toThrow(/Listing not found/);
+        });
+
+        it("returns undefined for an unknown security", () => {
+            const result = resolver.resolve({
+                securityId: 999999,
+                valuationDate: "2026-06-17",
+                exchangeCode: "NSE",
+            });
+
+            expect(result).toBeUndefined();
+        });
+    });
+});

@@ -19,6 +19,11 @@ type SecurityListingRow = {
     listing_id: number;
     symbol: string;
 };
+
+type SecurityAssetTypeRow = {
+    id: number;
+    asset_type: "EQUITY" | "ETF" | "MUTUAL_FUND";
+};
 export class SecurityRepository {
     constructor(private readonly db: Database.Database) { }
 
@@ -94,5 +99,15 @@ export class SecurityRepository {
             .run(name, isin ?? null);
 
         return this.findById(result.lastInsertRowid as number) as SecurityWithIsinRow;
+    }
+
+    findAssetTypeById(id: number): SecurityAssetTypeRow | undefined {
+        return this.db
+            .prepare(`
+            SELECT id, asset_type
+            FROM securities
+            WHERE id = ?
+        `)
+            .get(id) as SecurityAssetTypeRow | undefined;
     }
 }
