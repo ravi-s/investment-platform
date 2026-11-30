@@ -4,20 +4,21 @@ import { UserRepository } from "../repositories/user.js";
 
 import { TransactionService } from "./transaction.js";
 import { SecurityRepository } from "../repositories/security.js";
-import { MarketPriceRepository } from "../repositories/market-price.js";
+
+import { PriceResolver } from "./price-resolver.js";
 import type Database from "better-sqlite3"; export class PortfolioService {
     private readonly transactionService: TransactionService;
     private readonly portfolioRepository: PortfolioRepository;
     private readonly userRepository: UserRepository;
     private readonly securityRepository: SecurityRepository;
-    private readonly marketPriceRepository: MarketPriceRepository;
+    private readonly priceResolver: PriceResolver;
 
     constructor(db: Database.Database) {
         this.transactionService = new TransactionService(db);
         this.portfolioRepository = new PortfolioRepository(db);
         this.userRepository = new UserRepository();
         this.securityRepository = new SecurityRepository(db);
-        this.marketPriceRepository = new MarketPriceRepository(db);
+        this.priceResolver = new PriceResolver(db);
     }
 
     createPortfolio(userId: number, name: string) {
@@ -48,6 +49,7 @@ import type Database from "better-sqlite3"; export class PortfolioService {
             date
         );
     }
+
     getPortfolioValuation(
         portfolioId: number,
         date: string,
@@ -59,41 +61,56 @@ import type Database from "better-sqlite3"; export class PortfolioService {
         );
 
         const positions = holdings.map((holding) => {
-            const listing =
-                this.securityRepository.findListingBySecurityAndExchange(
-                    holding.security_id,
-                    exchangeCode
-                ) as { listing_id: number } | undefined;
+            const resolvedPrice = this.priceResolver.resolve({
+                securityId: holding.security_id,
+                valuationDate: date,
+                exchangeCode,
+            });
 
-            if (!listing) {
-                throw new Error(
-                    `Listing not found for security ${holding.security_id} on ${exchangeCode}`
+            if (!resolvedPrice) {
+                const security = this.securityRepository.findAssetTypeById(
+                    holding.security_id
                 );
-            }
 
-            const price = this.marketPriceRepository.findByListingAndDate(
-                listing.listing_id,
-                date
-            ) as {
-                listing_id: number;
-                price_date: string;
-                close_price: number;
-            } | undefined;
+                if (security?.asset_type === "MUTUAL_FUND") {
+                    throw new Error(
+                        `Historical price not found for security ${holding.security_id} on ${date}`
+                    );
+                }
 
-            if (!price) {
+                const listing =
+                    this.securityRepository.findListingBySecurityAndExchange(
+                        holding.security_id,
+                        exchangeCode
+                    );
+
+                if (!listing) {
+                    throw new Error(
+                        `Listing not found for security ${holding.security_id} on ${exchangeCode}`
+                    );
+                }
+
                 throw new Error(
                     `Historical price not found for listing ${listing.listing_id} on ${date}`
                 );
             }
 
-            const marketValue =
-                holding.quantity * price.close_price;
+            const marketValue = holding.quantity * resolvedPrice.value;
 
             return {
                 security_id: holding.security_id,
-                listing_id: listing.listing_id,
                 quantity: holding.quantity,
-                close_price: price.close_price,
+
+                // Common price-resolution fields.
+                price: resolvedPrice.value,
+                price_effective_date: resolvedPrice.effectiveDate,
+
+                // Preserve existing equity/ETF response fields.
+                ...(resolvedPrice.listingId !== undefined && {
+                    listing_id: resolvedPrice.listingId,
+                    close_price: resolvedPrice.value,
+                }),
+
                 market_value: marketValue,
             };
         });
@@ -111,4 +128,5 @@ import type Database from "better-sqlite3"; export class PortfolioService {
             total_market_value: totalMarketValue,
         };
     }
+
 }

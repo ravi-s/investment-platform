@@ -17,6 +17,7 @@ export type ResolvedPrice = {
     securityId: number;
     value: number;
     effectiveDate: string;
+    listingId?: number;
 };
 
 /** Resolves historical prices using the data source appropriate to each asset type. */
@@ -91,6 +92,7 @@ export class PriceResolver {
             securityId: request.securityId,
             value: price.close_price,
             effectiveDate: price.price_date,
+            listingId: listing.listing_id,
         };
     }
 

@@ -4,6 +4,7 @@ import { runMigrations } from "../db/migration-runner.js";
 import { PortfolioService } from "../services/portfolio.js";
 import { TransactionService } from "../services/transaction.js";
 import { MarketPriceService } from "../services/market-price.js";
+import { MutualFundNavRepository } from "../repositories/mutual-fund-nav.repository.js";
 
 describe("PortfolioService", () => {
     let testDb: Database.Database;
@@ -70,6 +71,13 @@ describe("PortfolioService", () => {
                 VALUES (?, 1, 'RELIANCE')
             `)
             .run(security.lastInsertRowid);
+
+        testDb
+            .prepare(`
+                INSERT INTO portfolios (user_id, name)
+                VALUES (1, 'Test Mutual Fund Portfolio')
+    `)
+            .run();
 
         const transactionService = new TransactionService(testDb);
 
@@ -219,6 +227,46 @@ describe("PortfolioService", () => {
                 VALUES (?, 1, 'WIPRO')
             `)
             .run(wiproSecurity.lastInsertRowid);
+        const mutualFundSecurity = testDb
+            .prepare(`
+        INSERT INTO securities (name, isin, asset_type)
+        VALUES (?, ?, 'MUTUAL_FUND')
+    `)
+            .run(
+                "Test Mutual Fund",
+                "TESTMF0000001",
+            );
+
+        const mutualFundSecurityId = Number(
+            mutualFundSecurity.lastInsertRowid
+        );
+
+        transactionService.create(
+            6,
+            mutualFundSecurityId,
+            "BUY",
+            100,
+            100,
+            "2026-09-22",
+        );
+
+        const navRepository = new MutualFundNavRepository(testDb);
+
+        navRepository.create(
+            mutualFundSecurityId,
+            "2026-09-22",
+            102.50,
+            "AMFI",
+            "2026-09-23T06:00:00.000Z",
+        );
+
+        navRepository.create(
+            mutualFundSecurityId,
+            "2026-09-24",
+            105.00,
+            "AMFI",
+            "2026-09-25T06:00:00.000Z",
+        );
 
         // Included: dated on the valuation date itself.
         transactionService.create(
@@ -315,5 +363,34 @@ describe("PortfolioService", () => {
 
         expect(result.positions[0]?.quantity).toBe(30);
         expect(result.total_market_value).toBe(30 * 500);
+    });
+
+    it("uses the latest available market price on or before the valuation date", () => {
+        const result = portfolioService.getPortfolioValuation(
+            1,
+            "2026-09-24",
+            "NSE"
+        );
+
+        expect(result.positions[0]?.quantity).toBe(100);
+        expect(result.positions[0]?.close_price).toBe(2650);
+        expect(result.positions[0]?.price_effective_date)
+            .toBe("2026-09-23");
+        expect(result.total_market_value).toBe(265000);
+    });
+
+    it("values mutual fund holdings using NAV without requiring an exchange listing", () => {
+        const result = portfolioService.getPortfolioValuation(
+            6,
+            "2026-09-23",
+            "NSE"
+        );
+
+        expect(result.positions).toHaveLength(1);
+        expect(result.positions[0]?.quantity).toBe(100);
+        expect(result.positions[0]?.price).toBe(102.50);
+        expect(result.positions[0]?.price_effective_date)
+            .toBe("2026-09-22");
+        expect(result.total_market_value).toBe(10250);
     });
 });

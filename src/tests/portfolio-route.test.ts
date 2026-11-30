@@ -188,6 +188,8 @@ describe("Portfolio routes", () => {
                     listing_id: listingId,
                     quantity: 100,
                     close_price: 2650,
+                    price: 2650,
+                    price_effective_date: "2026-09-23",
                     market_value: 265000,
                 },
             ],
@@ -198,7 +200,7 @@ describe("Portfolio routes", () => {
     it("returns 422 when historical price is unavailable", async () => {
         const response = await app.inject({
             method: "GET",
-            url: `/api/portfolios/${portfolioId}/valuation?date=2026-09-24&exchange=NSE`,
+            url: `/api/portfolios/${portfolioId}/valuation?date=2026-09-22&exchange=NSE`,
             headers: {
                 cookie: await authenticatedCookie(),
             },
@@ -207,7 +209,7 @@ describe("Portfolio routes", () => {
         expect(response.statusCode).toBe(422);
 
         expect(response.json()).toEqual({
-            error: `Historical price not found for listing ${listingId} on 2026-09-24`,
+            error: `Historical price not found for listing ${listingId} on 2026-09-22`,
         });
     });
 
@@ -265,6 +267,8 @@ describe("Portfolio routes", () => {
                     listing_id: listingId,
                     quantity: 100,
                     close_price: 2650,
+                    price: 2650,
+                    price_effective_date: "2026-09-23",
                     market_value: 265000,
                 },
             ],
