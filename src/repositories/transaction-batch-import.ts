@@ -7,12 +7,30 @@ export type TransactionImportBatchStatus =
     | "APPLIED"
     | "REJECTED";
 
+/** Providers supported by the transaction import pipeline. */
+export type TransactionImportProvider = "ZERODHA";
+
+/**
+ * Report types that may exist in persisted batches.
+ * UNKNOWN is retained for legacy batches migrated without report metadata.
+ */
+export type TransactionImportReportType =
+    | "UNKNOWN"
+    | "EQUITY_TRANSACTIONS"
+    | "MUTUAL_FUND_TRANSACTIONS";
+
+/** Report types permitted when creating new batches. */
+export type NewTransactionImportReportType =
+    Exclude<TransactionImportReportType, "UNKNOWN">;
+
 /** A persisted transaction import batch. */
 export type TransactionImportBatch = {
     id: number;
     user_id: number;
     portfolio_id: number;
     content_hash: string;
+    provider: TransactionImportProvider;
+    report_type: TransactionImportReportType;
     status: TransactionImportBatchStatus;
     created_at: string;
     applied_at: string | null;
@@ -31,6 +49,8 @@ export class TransactionImportBatchRepository {
                     user_id,
                     portfolio_id,
                     content_hash,
+                    provider,
+                    report_type,
                     status,
                     created_at,
                     applied_at
@@ -67,18 +87,22 @@ export class TransactionImportBatchRepository {
     create(
         userId: number,
         portfolioId: number,
-        contentHash: string
+        contentHash: string,
+        provider: TransactionImportProvider,
+        reportType: NewTransactionImportReportType
     ): TransactionImportBatch {
         const result = this.db
             .prepare(`
                 INSERT INTO transaction_import_batches (
                     user_id,
                     portfolio_id,
-                    content_hash
+                    content_hash,
+                    provider,
+                    report_type
                 )
-                VALUES (?, ?, ?)
+                VALUES (?, ?, ?, ?, ?)
             `)
-            .run(userId, portfolioId, contentHash);
+            .run(userId, portfolioId, contentHash, provider, reportType);
 
         const batch = this.findById(Number(result.lastInsertRowid));
 
