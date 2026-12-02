@@ -48,7 +48,9 @@ describe("TransactionImportBatchItemRepository", () => {
         batchId = batchRepository.create(
             userId,
             portfolioId,
-            "b".repeat(64)
+            "b".repeat(64),
+            "ZERODHA",
+            "EQUITY_TRANSACTIONS"
         ).id;
     });
 
@@ -335,7 +337,9 @@ describe("TransactionImportBatchItemRepository", () => {
         const duplicateBatchId = batchRepository.create(
             userId,
             portfolioId,
-            "a".repeat(64)
+            "a".repeat(64),
+            "ZERODHA",
+            "EQUITY_TRANSACTIONS"
         ).id;
 
         const duplicateItem = itemRepository.createMany(duplicateBatchId, [{
@@ -350,11 +354,11 @@ describe("TransactionImportBatchItemRepository", () => {
             isin: "INF109K01W82",
             trade_id: "TRADE123",
             order_id: "ORDER456",
-        }])[0];
+        }])[0]!;
 
         // @ts-expect-error Classification fields will be added in the GREEN step.
         itemRepository.updateClassification(
-            duplicateItem?.id,
+            duplicateItem.id,
             "DUPLICATE_STAGED",
             "Matching execution already exists in another staged batch",
             originalItem.id
@@ -363,13 +367,14 @@ describe("TransactionImportBatchItemRepository", () => {
         const items = itemRepository.findByBatchId(duplicateBatchId);
 
         expect(items[0]).toMatchObject({
-            id: duplicateItem?.id,
+            id: duplicateItem.id,
             classification: "DUPLICATE_STAGED",
             classification_reason:
                 "Matching execution already exists in another staged batch",
             duplicate_of_item_id: originalItem.id,
         });
     });
+
     it("persists NEW classification without a reason or duplicate reference", () => {
         const item = createItem(2);
 
@@ -389,5 +394,17 @@ describe("TransactionImportBatchItemRepository", () => {
             classification_reason: null,
             duplicate_of_item_id: null,
         });
+    });
+
+    it("throws when updating classification for a nonexistent item", () => {
+        expect(() =>
+            // @ts-expect-error Classification fields will be added in the GREEN step.
+            itemRepository.updateClassification(
+                999999,
+                "NEW",
+                null,
+                null
+            )
+        ).toThrow();
     });
 });

@@ -12,6 +12,8 @@ describe("TransactionImportBatchRepository", () => {
     let portfolioId: number;
 
     const contentHash = "a".repeat(64);
+    const provider = "ZERODHA" as const;
+    const reportType = "EQUITY_TRANSACTIONS" as const;
 
     beforeEach(() => {
         db = new Database(":memory:");
@@ -47,13 +49,17 @@ describe("TransactionImportBatchRepository", () => {
         const batch = repository.create(
             userId,
             portfolioId,
-            contentHash
+            contentHash,
+            provider,
+            reportType
         );
 
         expect(batch).toMatchObject({
             user_id: userId,
             portfolio_id: portfolioId,
             content_hash: contentHash,
+            provider: "ZERODHA",
+            report_type: "EQUITY_TRANSACTIONS",
             status: "STAGED",
             applied_at: null,
         });
@@ -69,8 +75,7 @@ describe("TransactionImportBatchRepository", () => {
             userId,
             portfolioId,
             contentHash,
-            // @ts-expect-error The repository contract will be extended in the GREEN step.
-            "ZERODHA",
+            provider,
             "MUTUAL_FUND_TRANSACTIONS"
         );
 
@@ -89,7 +94,9 @@ describe("TransactionImportBatchRepository", () => {
         const created = repository.create(
             userId,
             portfolioId,
-            contentHash
+            contentHash,
+            provider,
+            reportType
         );
 
         expect(repository.findById(created.id)).toEqual(created);
@@ -103,7 +110,9 @@ describe("TransactionImportBatchRepository", () => {
         const batch = repository.create(
             userId,
             portfolioId,
-            contentHash
+            contentHash,
+            provider,
+            reportType
         );
 
         const transitioned = repository.transitionStatus(
@@ -125,7 +134,9 @@ describe("TransactionImportBatchRepository", () => {
         const batch = repository.create(
             userId,
             portfolioId,
-            contentHash
+            contentHash,
+            provider,
+            reportType
         );
 
         const transitioned = repository.transitionStatus(
@@ -146,7 +157,9 @@ describe("TransactionImportBatchRepository", () => {
         const batch = repository.create(
             userId,
             portfolioId,
-            contentHash
+            contentHash,
+            provider,
+            reportType
         );
 
         expect(
@@ -167,6 +180,4 @@ describe("TransactionImportBatchRepository", () => {
             repository.transitionStatus(999999, "APPLIED")
         ).toBe(false);
     });
-
-
 });
