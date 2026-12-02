@@ -77,6 +77,27 @@ describe("Transaction CSV import", () => {
         ].join("\n");
     }
 
+    function updateZerodhaCsvRow(
+        csv: string,
+        dataRowIndex: number,
+        updates: Record<number, string>
+    ): string {
+        const lines = csv.split(/\r?\n/);
+        const lineIndex = dataRowIndex + 1; // Skip header.
+        const fields = lines[lineIndex]?.split(",");
+
+        for (const [column, value] of Object.entries(updates)) {
+            if (fields) {
+                fields[Number(column)] = value;
+            }
+        }
+
+        if (fields) {
+            lines[lineIndex] = fields.join(",");
+        }
+        return lines.join("\n");
+    }
+
     beforeEach(() => {
         db = new Database(":memory:");
         db.pragma("foreign_keys = ON");
@@ -177,6 +198,8 @@ describe("Transaction CSV import", () => {
             portfolio_id: portfolioId,
             content_hash: createHash("sha256").update(csv).digest("hex"),
             status: "STAGED",
+            provider: "ZERODHA",
+            report_type: "EQUITY_TRANSACTIONS",
         });
 
         // Both parsed CSV rows should be persisted as batch items.
@@ -235,6 +258,675 @@ describe("Transaction CSV import", () => {
         ).toEqual([]);
     });
 
+
+    it("classifies a first-seen Zerodha trade ID as NEW", () => {
+        const csv = twoValidZerodhaTransactionsCsv();
+
+        // A fresh test database contains no previously staged or applied trades.
+        const result = importService.stageCsv(userId, portfolioId, csv);
+
+        expect(result.items).toHaveLength(2);
+
+        expect(result.items[0]).toMatchObject({
+            trade_id: "trade-001",
+            classification: "NEW",
+            classification_reason: null,
+            duplicate_of_item_id: null,
+        });
+    });
+
+    it("classifies a matching trade ID from an applied batch as DUPLICATE_APPLIED", () => {
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+
+        // Stage and apply the original batch.
+        const original = importService.stageCsv(
+            userId,
+            portfolioId,
+            originalCsv
+        );
+
+        importService.applyStagedBatch(
+            userId,
+            portfolioId,
+            original.batch.id
+        );
+
+        // Re-import identical executions from a differently named source file.
+        // This changes the file hash but preserves execution identity.
+        const duplicateCsv = originalCsv.replaceAll(
+            "zerodha-test.csv",
+            "zerodha-reimport.csv"
+        );
+
+        const duplicate = importService.stageCsv(
+            userId,
+            portfolioId,
+            duplicateCsv
+        );
+
+        expect(duplicate.items).toHaveLength(2);
+
+        expect(duplicate.items[0]).toMatchObject({
+            trade_id: "trade-001",
+            classification: "DUPLICATE_APPLIED",
+            duplicate_of_item_id: original.items[0]?.id,
+        });
+    });
+    it("classifies a matching trade ID in another staged batch as DUPLICATE_STAGED", () => {
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+
+        // Stage the first batch but deliberately do not apply it.
+        const original = importService.stageCsv(
+            userId,
+            portfolioId,
+            originalCsv
+        );
+
+        // Different file hash, identical execution details.
+        const duplicateCsv = originalCsv.replaceAll(
+            "zerodha-test.csv",
+            "zerodha-reimport.csv"
+        );
+
+        const duplicate = importService.stageCsv(
+            userId,
+            portfolioId,
+            duplicateCsv
+        );
+
+        expect(original.batch.status).toBe("STAGED");
+        expect(duplicate.batch.status).toBe("STAGED");
+        expect(duplicate.items).toHaveLength(2);
+
+        expect(duplicate.items[0]).toMatchObject({
+            trade_id: "trade-001",
+            classification: "DUPLICATE_STAGED",
+            duplicate_of_item_id: original.items[0].id,
+        });
+    });
+
+    it("classifies a matching trade ID with different transaction details as IDENTITY_CONFLICT", () => {
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+
+        // Stage the original execution.
+        const original = importService.stageCsv(
+            userId,
+            portfolioId,
+            originalCsv
+        );
+
+        // Keep the trade ID, but change quantity and signed units.
+        // Also change source_file to produce a different file hash.
+
+
+        const conflictingLines = originalCsv.split("\n");
+        const conflictingFields = conflictingLines[1].split(",");
+
+        // Preserve trade identity, but change the economic details.
+        conflictingFields[8] = "11";  // quantity
+        conflictingFields[13] = "zerodha-conflict.csv"; // source_file
+        conflictingFields[15] = "11"; // signed_units
+
+        conflictingLines[1] = conflictingFields.join(",");
+        const conflictingCsv = conflictingLines.join("\n");
+
+        expect(conflictingCsv).not.toBe(originalCsv);
+
+
+        const conflicting = importService.stageCsv(
+            userId,
+            portfolioId,
+            conflictingCsv
+        );
+
+        expect(conflicting.items).toHaveLength(2);
+
+        expect(conflicting.items[0]).toMatchObject({
+            trade_id: "trade-001",
+            quantity: 11,
+            classification: "IDENTITY_CONFLICT",
+        });
+
+        expect(conflicting.items[0].classification_reason).toEqual(
+            expect.any(String)
+        );
+        expect(conflicting.items[0].classification_reason.length).toBeGreaterThan(0);
+    });
+
+    it("classifies a row without a trade ID as REVIEW_REQUIRED", () => {
+        const csv = updateZerodhaCsvRow(
+            twoValidZerodhaTransactionsCsv(),
+            0,
+            {
+                10: "",
+            }
+        );
+
+        const result = importService.stageCsv(userId, portfolioId, csv);
+
+        expect(result.items).toHaveLength(2);
+
+        expect(result.items[0]).toMatchObject({
+            trade_id: null,
+            classification: "REVIEW_REQUIRED",
+        });
+
+        expect(result.items[0].classification_reason).toEqual(
+            expect.any(String)
+        );
+        expect(result.items[0].classification_reason.length).toBeGreaterThan(0);
+
+        // The second row has a valid trade ID and remains NEW.
+        expect(result.items[1]).toMatchObject({
+            trade_id: "trade-002",
+            classification: "NEW",
+        });
+    });
+    it("retains repeated trade IDs within one file and classifies the later row as DUPLICATE_STAGED", () => {
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const lines = originalCsv.split("\n");
+
+        const duplicateFields = lines[1].split(",");
+
+        // Preserve the same execution identity and normalized details.
+        // Change source metadata so the two source rows remain distinguishable.
+        duplicateFields[13] = "zerodha-duplicate.csv";
+        duplicateFields[14] = "22";
+
+        lines[2] = duplicateFields.join(",");
+
+        const csv = lines.join("\n");
+        const result = importService.stageCsv(userId, portfolioId, csv);
+
+        expect(result.items).toHaveLength(2);
+
+        expect(result.items[0]).toMatchObject({
+            trade_id: "trade-001",
+            classification: "NEW",
+            duplicate_of_item_id: null,
+        });
+
+        expect(result.items[1]).toMatchObject({
+            trade_id: "trade-001",
+            classification: "DUPLICATE_STAGED",
+            duplicate_of_item_id: result.items[0].id,
+        });
+
+        // Both source records remain independently auditable.
+        expect(result.items.map(item => item.source_row)).toEqual([2, 3]);
+    });
+
+    it("retains distinct trade IDs even when they share the same order ID", () => {
+        const csv = updateZerodhaCsvRow(
+            twoValidZerodhaTransactionsCsv(),
+            1,
+            {
+                11: "order-001",
+            }
+        );
+
+        const result = importService.stageCsv(userId, portfolioId, csv);
+
+        expect(result.items).toHaveLength(2);
+
+        expect(result.items.map(item => item.order_id)).toEqual([
+            "order-001",
+            "order-001",
+        ]);
+
+        expect(result.items.map(item => item.trade_id)).toEqual([
+            "trade-001",
+            "trade-002",
+        ]);
+
+        expect(result.items.map(item => item.classification)).toEqual([
+            "NEW",
+            "NEW",
+        ]);
+    });
+
+    it("retains identical economic transactions with distinct trade IDs as NEW", () => {
+        // Start with two valid transactions.
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+
+        const lines = originalCsv.split("\n");
+        const secondFields = lines[1].split(",");
+
+        // Preserve all economic attributes, but give the second row
+        // a distinct execution identity and source provenance.
+        secondFields[10] = "trade-distinct-002";
+        secondFields[13] = "zerodha-distinct.csv";
+        secondFields[14] = "22";
+
+        lines[2] = secondFields.join(",");
+
+        const result = importService.stageCsv(
+            userId,
+            portfolioId,
+            lines.join("\n")
+        );
+
+        expect(result.items).toHaveLength(2);
+
+        // Both transactions have identical economic attributes.
+        expect(result.items[0]).toMatchObject({
+            classification: "NEW",
+            type: "BUY",
+            transaction_date: "2026-10-01",
+            quantity: 10,
+            price: 2500,
+        });
+
+        expect(result.items[1]).toMatchObject({
+            classification: "NEW",
+            type: "BUY",
+            transaction_date: "2026-10-01",
+            quantity: 10,
+            price: 2500,
+        });
+
+        // Their execution identities must remain distinct.
+        expect(result.items[0].trade_id).toBe("trade-001");
+        expect(result.items[1].trade_id).toBe("trade-distinct-002");
+        expect(result.items[0].trade_id).not.toBe(result.items[1].trade_id);
+    });
+
+    it("retains both distinct ICICI purchases on 2026-05-05 as NEW", async () => {
+        const historicalCsv = await readFile(
+            new URL(
+                "./fixtures/consolidated_current_holdings_transactions_2018_2026.csv",
+                import.meta.url
+            ),
+            "utf8"
+        );
+
+        const result = importService.stageCsv(
+            userId,
+            portfolioId,
+            historicalCsv
+        );
+
+        const iciciPurchases = result.items.filter(item =>
+            item.transaction_date === "2026-05-05" &&
+            item.isin === "INF109K01W82" &&
+            item.type === "BUY" &&
+            item.quantity === 71.157 &&
+            item.price === 70.2634
+        );
+
+        expect(iciciPurchases).toHaveLength(2);
+
+        expect(
+            iciciPurchases.map(item => item.trade_id).sort()
+        ).toEqual([
+            "2688518626",
+            "2694779745",
+        ]);
+
+        expect(
+            iciciPurchases.map(item => item.classification)
+        ).toEqual(["NEW", "NEW"]);
+
+        // Both source records must remain independently identifiable.
+        expect(
+            new Set(iciciPurchases.map(item => item.source_row)).size
+        ).toBe(2);
+    });
+
+    //Tests 11–14: application and auditability
+    it("applies only NEW rows and skips duplicate rows", () => {
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const lines = originalCsv.split("\n");
+        const duplicateFields = lines[1].split(",");
+
+        duplicateFields[13] = "zerodha-duplicate.csv";
+        duplicateFields[14] = "22";
+        lines[2] = duplicateFields.join(",");
+
+        const staged = importService.stageCsv(
+            userId,
+            portfolioId,
+            lines.join("\n")
+        );
+
+        expect(staged.items).toHaveLength(2);
+
+        const applied = importService.applyStagedBatch(
+            userId,
+            portfolioId,
+            staged.batch.id
+        );
+
+        // Only the first, NEW row creates a transaction.
+        expect(applied).toHaveLength(1);
+
+        expect(
+            db.prepare(`
+            SELECT COUNT(*) AS count
+            FROM transactions
+            WHERE portfolio_id = ?
+        `).get(portfolioId)
+        ).toEqual({ count: 1 });
+
+        expect(
+            db.prepare(`
+            SELECT quantity
+            FROM holdings
+            WHERE portfolio_id = ? AND security_id = ?
+        `).get(portfolioId, securityId)
+        ).toEqual({ quantity: 10 });
+
+        const items = db.prepare(`
+        SELECT classification, transaction_id
+        FROM transaction_import_batch_items
+        WHERE batch_id = ?
+        ORDER BY source_row
+    `).all(staged.batch.id);
+
+        expect(items).toEqual([
+            {
+                classification: "NEW",
+                transaction_id: applied[0].id,
+            },
+            {
+                classification: "DUPLICATE_STAGED",
+                transaction_id: null,
+            },
+        ]);
+    });
+
+    it("blocks application when conflict or review rows exist", () => {
+        const originalCsv = twoValidZerodhaTransactionsCsv();
+
+        // Establish the original execution identities.
+        importService.stageCsv(userId, portfolioId, originalCsv);
+
+        // Change the first execution's quantity, and remove the second
+        // execution's trade ID.
+        let blockedCsv = updateZerodhaCsvRow(
+            originalCsv.replaceAll(
+                "zerodha-test.csv",
+                "zerodha-review.csv"
+            ),
+            0,
+            {
+                8: "11",
+                15: "11",
+            }
+        );
+
+        blockedCsv = updateZerodhaCsvRow(
+            blockedCsv,
+            1,
+            {
+                10: "",
+            }
+        );
+
+        const staged = importService.stageCsv(
+            userId,
+            portfolioId,
+            blockedCsv
+        );
+
+        expect(staged.items[0].classification).toBe("IDENTITY_CONFLICT");
+        expect(staged.items[1].classification).toBe("REVIEW_REQUIRED");
+
+        expect(() =>
+            importService.applyStagedBatch(
+                userId,
+                portfolioId,
+                staged.batch.id
+            )
+        ).toThrow();
+
+        // No financial transactions.
+        expect(
+            db.prepare(`
+            SELECT id FROM transactions WHERE portfolio_id = ?
+        `).all(portfolioId)
+        ).toEqual([]);
+
+        // No holdings.
+        expect(
+            db.prepare(`
+            SELECT id FROM holdings WHERE portfolio_id = ?
+        `).all(portfolioId)
+        ).toEqual([]);
+
+        // No transaction associations.
+        expect(
+            db.prepare(`
+            SELECT transaction_id
+            FROM transaction_import_batch_items
+            WHERE batch_id = ?
+        `).all(staged.batch.id)
+        ).toEqual([
+            { transaction_id: null },
+            { transaction_id: null },
+        ]);
+
+        // No applied import history.
+        expect(
+            db.prepare(`
+            SELECT id
+            FROM transaction_imports
+            WHERE user_id = ? AND portfolio_id = ?
+        `).all(userId, portfolioId)
+        ).toEqual([]);
+
+        // The blocked batch remains STAGED.
+        expect(
+            db.prepare(`
+            SELECT status
+            FROM transaction_import_batches
+            WHERE id = ?
+        `).get(staged.batch.id)
+        ).toEqual({ status: "STAGED" });
+    });
+
+    it.each(["REJECTED", "APPLIED"] as const)(
+        "revalidates a staged duplicate when the original batch becomes %s",
+        originalStatus => {
+            const originalCsv = twoValidZerodhaTransactionsCsv();
+
+            const original = importService.stageCsv(
+                userId,
+                portfolioId,
+                originalCsv
+            );
+
+            const duplicateCsv = originalCsv.replaceAll(
+                "zerodha-test.csv",
+                "zerodha-reimport.csv"
+            );
+
+            const duplicate = importService.stageCsv(
+                userId,
+                portfolioId,
+                duplicateCsv
+            );
+
+            // Both rows initially reference the original staged batch.
+            expect(
+                duplicate.items.map(item => item.classification)
+            ).toEqual([
+                "DUPLICATE_STAGED",
+                "DUPLICATE_STAGED",
+            ]);
+
+            expect(
+                duplicate.items.map(item => item.duplicate_of_item_id)
+            ).toEqual([
+                original.items[0].id,
+                original.items[1].id,
+            ]);
+
+            if (originalStatus === "REJECTED") {
+                // Establish the rejected state for this revalidation test.
+                db.prepare(`
+                UPDATE transaction_import_batches
+                SET status = 'REJECTED'
+                WHERE id = ?
+            `).run(original.batch.id);
+            } else {
+                // Apply the original batch through the public service API.
+                importService.applyStagedBatch(
+                    userId,
+                    portfolioId,
+                    original.batch.id
+                );
+            }
+
+            // Applying the second batch must revalidate its classifications.
+            const applied = importService.applyStagedBatch(
+                userId,
+                portfolioId,
+                duplicate.batch.id
+            );
+
+            const expectedNewTransactions =
+                originalStatus === "REJECTED" ? 2 : 0;
+
+            expect(applied).toHaveLength(expectedNewTransactions);
+
+            expect(
+                db.prepare(`
+                SELECT COUNT(*) AS count
+                FROM transactions
+                WHERE portfolio_id = ?
+            `).get(portfolioId)
+            ).toEqual({ count: 2 });
+
+            const duplicateItems = db.prepare(`
+            SELECT classification, duplicate_of_item_id, transaction_id
+            FROM transaction_import_batch_items
+            WHERE batch_id = ?
+            ORDER BY source_row
+        `).all(duplicate.batch.id);
+
+            if (originalStatus === "REJECTED") {
+                // The rejected original no longer reserves these trade IDs.
+                // The second batch must now apply both rows as NEW.
+                expect(duplicateItems).toEqual([
+                    {
+                        classification: "NEW",
+                        duplicate_of_item_id: null,
+                        transaction_id: expect.any(Number),
+                    },
+                    {
+                        classification: "NEW",
+                        duplicate_of_item_id: null,
+                        transaction_id: expect.any(Number),
+                    },
+                ]);
+            } else {
+                // The original batch has been applied, so the second batch
+                // must retain duplicate classification and create no transactions.
+                expect(duplicateItems).toEqual([
+                    {
+                        classification: "DUPLICATE_APPLIED",
+                        duplicate_of_item_id: original.items[0].id,
+                        transaction_id: null,
+                    },
+                    {
+                        classification: "DUPLICATE_APPLIED",
+                        duplicate_of_item_id: original.items[1].id,
+                        transaction_id: null,
+                    },
+                ]);
+            }
+
+            expect(
+                db.prepare(`
+                SELECT status
+                FROM transaction_import_batches
+                WHERE id = ?
+            `).get(duplicate.batch.id)
+            ).toEqual({ status: "APPLIED" });
+        }
+    );
+
+    it("retrieves transaction provenance through its batch item and import batch", () => {
+        const csv = twoValidZerodhaTransactionsCsv();
+
+        const staged = importService.stageCsv(
+            userId,
+            portfolioId,
+            csv
+        );
+
+        importService.applyStagedBatch(
+            userId,
+            portfolioId,
+            staged.batch.id
+        );
+
+        const provenance = db.prepare(`
+        SELECT
+            t.id AS transaction_id,
+            t.transaction_date,
+            t.quantity,
+            t.price,
+            i.source_row,
+            i.source_file,
+            i.source_row_number,
+            i.isin,
+            i.trade_id,
+            i.order_id,
+            i.transaction_id AS linked_transaction_id,
+            b.id AS batch_id,
+            b.content_hash,
+            b.status
+        FROM transactions t
+        JOIN transaction_import_batch_items i
+            ON i.transaction_id = t.id
+        JOIN transaction_import_batches b
+            ON b.id = i.batch_id
+        WHERE t.portfolio_id = ?
+        ORDER BY i.source_row
+    `).all(portfolioId);
+
+        expect(provenance).toHaveLength(2);
+
+        expect(provenance).toMatchObject([
+            {
+                transaction_date: "2026-10-01",
+                quantity: 10,
+                price: 2500,
+                source_row: 2,
+                source_file: "zerodha-test.csv",
+                source_row_number: 14,
+                isin: "INE000A01011",
+                trade_id: "trade-001",
+                order_id: "order-001",
+                batch_id: staged.batch.id,
+                content_hash: createHash("sha256").update(csv).digest("hex"),
+                status: "APPLIED",
+            },
+            {
+                transaction_date: "2026-10-03",
+                quantity: 5,
+                price: 2550,
+                source_row: 3,
+                source_file: "zerodha-test.csv",
+                source_row_number: 22,
+                isin: "INE000A01011",
+                trade_id: "trade-002",
+                order_id: "order-002",
+                batch_id: staged.batch.id,
+                content_hash: createHash("sha256").update(csv).digest("hex"),
+                status: "APPLIED",
+            },
+        ]);
+
+        // Each transaction must be linked to the exact source item.
+        expect(
+            provenance.every(
+                row => row.transaction_id === row.linked_transaction_id
+            )
+        ).toBe(true);
+    });
 
     it("rejects staging the same CSV twice", async () => {
         const csv = twoValidZerodhaTransactionsCsv();
@@ -1600,6 +2292,8 @@ describe("Transaction CSV import", () => {
             portfolio_id: portfolioId,
             content_hash: createHash("sha256").update(csv).digest("hex"),
             status: "STAGED",
+            provider: "ZERODHA",
+            report_type: "EQUITY_TRANSACTIONS",
         });
 
         expect(result.items).toHaveLength(477);

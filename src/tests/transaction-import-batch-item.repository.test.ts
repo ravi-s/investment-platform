@@ -329,4 +329,65 @@ describe("TransactionImportBatchItemRepository", () => {
 
         expect(itemRepository.findByBatchId(batchId)).toEqual(items);
     });
+
+    it("persists and retrieves row classification fields", () => {
+        const originalItem = createItem(2);
+        const duplicateBatchId = batchRepository.create(
+            userId,
+            portfolioId,
+            "a".repeat(64)
+        ).id;
+
+        const duplicateItem = itemRepository.createMany(duplicateBatchId, [{
+            source_row: 2,
+            transaction_date: "2026-10-01",
+            security_id: securityId,
+            type: "BUY",
+            quantity: 10,
+            price: 2500,
+            source_file: "transactions.csv",
+            source_row_number: 2,
+            isin: "INF109K01W82",
+            trade_id: "TRADE123",
+            order_id: "ORDER456",
+        }])[0];
+
+        // @ts-expect-error Classification fields will be added in the GREEN step.
+        itemRepository.updateClassification(
+            duplicateItem?.id,
+            "DUPLICATE_STAGED",
+            "Matching execution already exists in another staged batch",
+            originalItem.id
+        );
+
+        const items = itemRepository.findByBatchId(duplicateBatchId);
+
+        expect(items[0]).toMatchObject({
+            id: duplicateItem?.id,
+            classification: "DUPLICATE_STAGED",
+            classification_reason:
+                "Matching execution already exists in another staged batch",
+            duplicate_of_item_id: originalItem.id,
+        });
+    });
+    it("persists NEW classification without a reason or duplicate reference", () => {
+        const item = createItem(2);
+
+        // @ts-expect-error Classification fields will be added in the GREEN step.
+        itemRepository.updateClassification(
+            item.id,
+            "NEW",
+            null,
+            null
+        );
+
+        const items = itemRepository.findByBatchId(batchId);
+
+        expect(items[0]).toMatchObject({
+            id: item.id,
+            classification: "NEW",
+            classification_reason: null,
+            duplicate_of_item_id: null,
+        });
+    });
 });

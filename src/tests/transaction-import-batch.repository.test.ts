@@ -64,6 +64,27 @@ describe("TransactionImportBatchRepository", () => {
         expect(repository.findById(batch.id)).toEqual(batch);
     });
 
+    it("persists and retrieves provider and report type", () => {
+        const batch = repository.create(
+            userId,
+            portfolioId,
+            contentHash,
+            // @ts-expect-error The repository contract will be extended in the GREEN step.
+            "ZERODHA",
+            "MUTUAL_FUND_TRANSACTIONS"
+        );
+
+        expect(batch).toMatchObject({
+            provider: "ZERODHA",
+            report_type: "MUTUAL_FUND_TRANSACTIONS",
+        });
+
+        expect(repository.findById(batch.id)).toMatchObject({
+            provider: "ZERODHA",
+            report_type: "MUTUAL_FUND_TRANSACTIONS",
+        });
+    });
+
     it("finds a batch by ID", () => {
         const created = repository.create(
             userId,
@@ -146,4 +167,6 @@ describe("TransactionImportBatchRepository", () => {
             repository.transitionStatus(999999, "APPLIED")
         ).toBe(false);
     });
+
+
 });
