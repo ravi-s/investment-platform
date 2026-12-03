@@ -2293,7 +2293,7 @@ describe("Transaction CSV import", () => {
             content_hash: createHash("sha256").update(csv).digest("hex"),
             status: "STAGED",
             provider: "ZERODHA",
-            report_type: "EQUITY_TRANSACTIONS",
+            report_type: "MUTUAL_FUND_TRANSACTIONS",
         });
 
         expect(result.items).toHaveLength(477);
