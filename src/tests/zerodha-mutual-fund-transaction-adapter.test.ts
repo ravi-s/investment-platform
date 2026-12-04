@@ -1,0 +1,401 @@
+
+import Database from "better-sqlite3";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { runMigrations } from "../db/migration-runner.ts";
+import { SecurityRepository } from "../repositories/security.ts";
+import { ZerodhaMutualFundTransactionAdapter } from "../services/zerodha-mutual-fund-transaction-adapter.ts";
+
+describe("ZerodhaMutualFundTransactionAdapter", () => {
+    let db: Database.Database;
+    let securityRepository: SecurityRepository;
+    let adapter: ZerodhaMutualFundTransactionAdapter;
+    let securityId: number;
+
+    const mutualFundHeaders = [
+        "isin",
+        "trade_date",
+        "trade_type",
+        "quantity",
+        "price",
+        "trade_id",
+        "order_id",
+        "source_file",
+        "source_row_number",
+        "signed_units",
+        "validation_flag",
+    ];
+
+    function mutualFundCsv(rows: string[][]): string {
+        return [
+            mutualFundHeaders.join(","),
+            ...rows.map(row => row.join(",")),
+        ].join("\n");
+    }
+
+    beforeEach(() => {
+        db = new Database(":memory:");
+        db.pragma("foreign_keys = ON");
+        runMigrations(db);
+
+        securityRepository = new SecurityRepository(db);
+
+        const security = securityRepository.findByIsin("INF846K01CX4");
+
+        if (!security) {
+            throw new Error("Test security not found: INF846K01CX4");
+        }
+
+        securityId = security.id;
+        adapter = new ZerodhaMutualFundTransactionAdapter(
+            securityRepository
+        );
+    });
+
+    afterEach(() => {
+        db.close();
+    });
+
+    it("maps historical rows by ISIN and preserves transaction provenance", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4",
+                "2026-05-05",
+                "buy",
+                "10.5",
+                "25.1234",
+                "10001",
+                "20001",
+                "2026-tilldate.csv",
+                "14",
+                "10.5",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4",
+                "2026-05-05",
+                "buy",
+                "10.5",
+                "25.1234",
+                "10002",
+                "20002",
+                "2026-tilldate.csv",
+                "15",
+                "10.5",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        const rows = adapter.adapt(csv);
+
+        expect(rows).toHaveLength(2);
+        expect(rows).toEqual([
+            {
+                sourceRow: 2,
+                transactionDate: "2026-05-05",
+                securityId,
+                type: "BUY",
+                quantity: 10.5,
+                price: 25.1234,
+                sourceFile: "2026-tilldate.csv",
+                sourceRowNumber: 14,
+                isin: "INF846K01CX4",
+                tradeId: "10001",
+                orderId: "20001",
+            },
+            {
+                sourceRow: 3,
+                transactionDate: "2026-05-05",
+                securityId,
+                type: "BUY",
+                quantity: 10.5,
+                price: 25.1234,
+                sourceFile: "2026-tilldate.csv",
+                sourceRowNumber: 15,
+                isin: "INF846K01CX4",
+                tradeId: "10002",
+                orderId: "20002",
+            },
+        ]);
+    });
+
+    it("accepts rows where broker identifiers are absent", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4",
+                "2026-05-06",
+                "sell",
+                "2",
+                "26.5",
+                "",
+                "",
+                "2019.csv",
+                "8",
+                "-2",
+                "CURRENT_HOLDINGS_ISIN",
+            ],
+        ]);
+
+        const rows = adapter.adapt(csv);
+
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({
+            securityId,
+            type: "SELL",
+            tradeId: null,
+            orderId: null,
+            sourceFile: "2019.csv",
+            sourceRowNumber: 8,
+        });
+    });
+
+    it("rejects an ISIN that has no matching security", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF000000000",
+                "2026-05-05",
+                "buy",
+                "10",
+                "25",
+                "10001",
+                "20001",
+                "2019.csv",
+                "8",
+                "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/ISIN/i);
+    });
+
+    it("accepts all supported validation flags", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4", "2026-05-06", "sell", "2", "26",
+                "10002", "20002", "2019.csv", "9", "-2",
+                "COMPLETE_CALENDAR_YEAR_EXPORT",
+            ],
+            [
+                "INF846K01CX4", "2026-05-07", "buy", "5", "27",
+                "10003", "20003", "2026.csv", "10", "5",
+                "CURRENT_HOLDINGS_ISIN",
+            ],
+        ]);
+
+        expect(adapter.adapt(csv)).toHaveLength(3);
+    });
+
+    it("rejects an incorrect signed-units sign", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8", "-10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/signed_units/i);
+    });
+
+    it("rejects signed units that do not match the transaction quantity", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8", "9",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/signed_units/i);
+    });
+
+    it("rejects an unrecognized validation flag", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8", "10",
+                "UNKNOWN_FLAG",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/validation_flag/i);
+    });
+
+    it("rejects a report missing a required mutual-fund header", () => {
+        const headers = mutualFundHeaders.filter(
+            header => header !== "signed_units"
+        );
+
+        const csv = [
+            headers.join(","),
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ].join(","),
+        ].join("\n");
+
+        expect(() => adapter.adapt(csv)).toThrow(/header|signed_units/i);
+    });
+
+    it("rejects an equity report instead of interpreting it as a mutual-fund report", () => {
+        const equityHeaders = [
+            "symbol",
+            "isin",
+            "trade_date",
+            "exchange",
+            "segment",
+            "series",
+            "trade_type",
+            "auction",
+            "quantity",
+            "price",
+            "trade_id",
+            "order_id",
+            "order_execution_time",
+        ];
+
+        const csv = [
+            equityHeaders.join(","),
+            [
+                "KIRLPNU",
+                "INE811A01038",
+                "2026-10-26",
+                "NSE",
+                "EQ",
+                "EQ",
+                "buy",
+                "false",
+                "17.000000",
+                "589.950012",
+                "406197984",
+                "1200000072943955",
+                "2026-10-26T12:43:53",
+            ].join(","),
+        ].join("\n");
+
+        expect(() => adapter.adapt(csv)).toThrow(/header|format|report/i);
+    });
+
+    it("rejects duplicate header names", () => {
+        const headers = [...mutualFundHeaders];
+        headers[1] = "isin";
+
+        const csv = [
+            headers.join(","),
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ].join(","),
+        ].join("\n");
+
+        expect(() => adapter.adapt(csv)).toThrow(/duplicate|header/i);
+    });
+
+    it("rejects invalid transaction dates", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-02-30", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/date/i);
+    });
+
+    it("rejects non-positive quantities and prices", () => {
+        const invalidQuantity = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "0", "25",
+                "10001", "20001", "2019.csv", "8", "0",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        const invalidPrice = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "0",
+                "10001", "20001", "2019.csv", "8", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(invalidQuantity)).toThrow(/quantity/i);
+        expect(() => adapter.adapt(invalidPrice)).toThrow(/price/i);
+    });
+
+    it("rejects an invalid original source row number", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "0", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/source row/i);
+    });
+
+    it("rejects a missing original source filename", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "", "8", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+        ]);
+
+        expect(() => adapter.adapt(csv)).toThrow(/source file/i);
+    });
+
+    it("adapts the complete consolidated 477-row historical dataset", () => {
+        const csvPath = resolve(
+            process.cwd(),
+            "src/tests/fixtures/consolidated_current_holdings_transactions_2018_2026.csv"
+        );
+
+        const csv = readFileSync(csvPath, "utf-8");
+        const rows = adapter.adapt(csv);
+
+        expect(rows).toHaveLength(477);
+        expect(rows.filter(row => row.type === "BUY")).toHaveLength(396);
+        expect(rows.filter(row => row.type === "SELL")).toHaveLength(81);
+
+        expect(new Set(rows.map(row => row.isin)).size).toBe(10);
+
+        expect(rows.map(row => row.sourceRow)).toEqual(
+            Array.from({ length: 477 }, (_, index) => index + 2)
+        );
+
+        const iciciPurchases = rows.filter(row =>
+            row.isin === "INF109K01W82" &&
+            row.transactionDate === "2026-05-05" &&
+            row.type === "BUY" &&
+            row.quantity === 71.157 &&
+            row.price === 70.2634
+        );
+
+        expect(iciciPurchases).toHaveLength(2);
+        expect(
+            iciciPurchases.map(row => row.tradeId).sort()
+        ).toEqual(["2688518626", "2694779745"]);
+
+        expect(
+            new Set(iciciPurchases.map(row => row.sourceRow)).size
+        ).toBe(2);
+
+        expect(
+            new Set(iciciPurchases.map(row => row.sourceRowNumber)).size
+        ).toBe(2);
+    });
+});

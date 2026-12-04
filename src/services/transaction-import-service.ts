@@ -10,7 +10,7 @@ import { DateOnlySchema } from "../schema/date.js";
 import { TransactionService } from "./transaction.js";
 
 import { SecurityRepository } from "../repositories/security.js";
-import { ZerodhaTransactionAdapter } from "./zerodha-transactional-adapter.ts";
+import { ZerodhaMutualFundTransactionAdapter } from "./zerodha-mutual-fund-transaction-adapter.ts";
 
 type TransactionType = "BUY" | "SELL";
 
@@ -236,7 +236,7 @@ export class TransactionImportService {
                 throw new Error("Portfolio not found");
             }
 
-            const adapter = new ZerodhaTransactionAdapter(
+            const adapter = new ZerodhaMutualFundTransactionAdapter(
                 new SecurityRepository(this.db)
             );
             const transactions = adapter.adapt(csv);

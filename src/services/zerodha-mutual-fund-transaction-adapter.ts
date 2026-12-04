@@ -2,7 +2,7 @@ import { parse } from "csv-parse/sync";
 import { DateOnlySchema } from "../schema/date.ts";
 import { SecurityRepository } from "../repositories/security.ts";
 
-export type AdaptedHistoricalTransaction = {
+export type AdaptedMutualFundTransaction = {
     sourceRow: number;
     transactionDate: string;
     securityId: number;
@@ -16,7 +16,7 @@ export type AdaptedHistoricalTransaction = {
     orderId: string | null;
 };
 
-type HistoricalCsvRow = {
+type ZerodhaMutualFundCsvRow = {
     isin: string;
     trade_date: string;
     trade_type: string;
@@ -30,17 +30,17 @@ type HistoricalCsvRow = {
     validation_flag: string;
 };
 
-export class ZerodhaTransactionAdapter {
+export class ZerodhaMutualFundTransactionAdapter {
     constructor(
         private readonly securityRepository: SecurityRepository
     ) { }
 
-    adapt(csv: string): AdaptedHistoricalTransaction[] {
+    adapt(csv: string): AdaptedMutualFundTransaction[] {
         const records = parse(csv, {
             columns: true,
             skip_empty_lines: true,
             trim: true,
-        }) as HistoricalCsvRow[];
+        }) as ZerodhaMutualFundCsvRow[];
 
         return records.map((row, index) => {
             const isin = row.isin?.trim();

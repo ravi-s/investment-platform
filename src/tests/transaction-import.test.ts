@@ -7,7 +7,7 @@ import { runMigrations } from "../db/migration-runner.ts";
 import { TransactionImportService } from "../services/transaction-import-service.ts";
 import { TransactionService } from "../services/transaction.ts";
 
-import { ZerodhaTransactionAdapter } from "../services/zerodha-transactional-adapter.ts";
+import { ZerodhaMutualFundTransactionAdapter } from "../services/zerodha-mutual-fund-transaction-adapter.ts";
 import { SecurityRepository } from "../repositories/security.ts";
 
 describe("Transaction CSV import", () => {
@@ -31,51 +31,85 @@ describe("Transaction CSV import", () => {
         );
     }
 
-    function twoValidZerodhaTransactionsCsv(): string {
+
+    const mutualFundHeaders = [
+        "isin",
+        "trade_date",
+        "trade_type",
+        "quantity",
+        "price",
+        "trade_id",
+        "order_id",
+        "source_file",
+        "source_row_number",
+        "signed_units",
+        "validation_flag",
+    ];
+
+    function twoValidMutualFundTransactionsCsv(): string {
         return [
+            mutualFundHeaders.join(","),
             [
-                "symbol", "isin", "trade_date", "exchange", "segment", "series",
-                "trade_type", "auction", "quantity", "price", "trade_id",
-                "order_id", "order_execution_time", "source_file",
-                "source_row_number", "signed_units", "validation_flag",
-            ].join(","),
-            [
-                "TEST", "INE000A01011", "2026-10-01", "NSE", "CASH", "EQ",
-                "buy", "false", "10", "2500", "trade-001", "order-001",
-                "2026-10-01 10:00:00", "zerodha-test.csv", "14", "10",
+                "INE000A01011",
+                "2026-10-01",
+                "buy",
+                "10",
+                "2500",
+                "trade-001",
+                "order-001",
+                "zerodha-test.csv",
+                "14",
+                "10",
                 "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
             ].join(","),
             [
-                "TEST", "INE000A01011", "2026-10-03", "NSE", "CASH", "EQ",
-                "buy", "false", "5", "2550", "trade-002", "order-002",
-                "2026-10-03 10:00:00", "zerodha-test.csv", "22", "5",
+                "INE000A01011",
+                "2026-10-03",
+                "buy",
+                "5",
+                "2550",
+                "trade-002",
+                "order-002",
+                "zerodha-test.csv",
+                "22",
+                "5",
                 "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
             ].join(","),
         ].join("\n");
     }
 
-    function zerodhaBuyThenSellCsv(): string {
+    function mutualFundBuyThenSellCsv(): string {
         return [
+            mutualFundHeaders.join(","),
             [
-                "symbol", "isin", "trade_date", "exchange", "segment", "series",
-                "trade_type", "auction", "quantity", "price", "trade_id",
-                "order_id", "order_execution_time", "source_file",
-                "source_row_number", "signed_units", "validation_flag",
-            ].join(","),
-            [
-                "TEST", "INE000A01011", "2026-10-01", "NSE", "CASH", "EQ",
-                "buy", "false", "10", "2500", "trade-001", "order-001",
-                "2026-10-01 10:00:00", "zerodha-test.csv", "14", "10",
+                "INE000A01011",
+                "2026-10-01",
+                "buy",
+                "10",
+                "2500",
+                "trade-001",
+                "order-001",
+                "zerodha-test.csv",
+                "14",
+                "10",
                 "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
             ].join(","),
             [
-                "TEST", "INE000A01011", "2026-10-03", "NSE", "CASH", "EQ",
-                "sell", "false", "11", "2550", "trade-002", "order-002",
-                "2026-10-03 10:00:00", "zerodha-test.csv", "22", "-11",
+                "INE000A01011",
+                "2026-10-03",
+                "sell",
+                "11",
+                "2550",
+                "trade-002",
+                "order-002",
+                "zerodha-test.csv",
+                "22",
+                "-11",
                 "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
             ].join(","),
         ].join("\n");
     }
+
 
     function updateZerodhaCsvRow(
         csv: string,
@@ -187,7 +221,7 @@ describe("Transaction CSV import", () => {
 
 
     it("stages valid CSV rows without modifying transactions, holdings, or import history", async () => {
-        const csv = twoValidZerodhaTransactionsCsv();
+        const csv = await readTwoValidBuyTransactionsCsv(securityId);
 
 
         const result = importService.stageCsv(userId, portfolioId, csv);
@@ -260,7 +294,7 @@ describe("Transaction CSV import", () => {
 
 
     it("classifies a first-seen Zerodha trade ID as NEW", () => {
-        const csv = twoValidZerodhaTransactionsCsv();
+        const csv = twoValidMutualFundTransactionsCsv();
 
         // A fresh test database contains no previously staged or applied trades.
         const result = importService.stageCsv(userId, portfolioId, csv);
@@ -276,7 +310,7 @@ describe("Transaction CSV import", () => {
     });
 
     it("classifies a matching trade ID from an applied batch as DUPLICATE_APPLIED", () => {
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
 
         // Stage and apply the original batch.
         const original = importService.stageCsv(
@@ -313,7 +347,7 @@ describe("Transaction CSV import", () => {
         });
     });
     it("classifies a matching trade ID in another staged batch as DUPLICATE_STAGED", () => {
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
 
         // Stage the first batch but deliberately do not apply it.
         const original = importService.stageCsv(
@@ -346,7 +380,7 @@ describe("Transaction CSV import", () => {
     });
 
     it("classifies a matching trade ID with different transaction details as IDENTITY_CONFLICT", () => {
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
 
         // Stage the original execution.
         const original = importService.stageCsv(
@@ -394,8 +428,8 @@ describe("Transaction CSV import", () => {
     });
 
     it("classifies a row without a trade ID as REVIEW_REQUIRED", () => {
-        const csv = updateZerodhaCsvRow(
-            twoValidZerodhaTransactionsCsv(),
+        const csv = updateMutualFundCsvRow(
+            twoValidMutualFundTransactionsCsv(),
             0,
             {
                 10: "",
@@ -423,7 +457,7 @@ describe("Transaction CSV import", () => {
         });
     });
     it("retains repeated trade IDs within one file and classifies the later row as DUPLICATE_STAGED", () => {
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
         const lines = originalCsv.split("\n");
 
         const duplicateFields = lines[1].split(",");
@@ -457,8 +491,8 @@ describe("Transaction CSV import", () => {
     });
 
     it("retains distinct trade IDs even when they share the same order ID", () => {
-        const csv = updateZerodhaCsvRow(
-            twoValidZerodhaTransactionsCsv(),
+        const csv = updateMutualFundCsvRow(
+            twoValidMutualFundTransactionsCsv(),
             1,
             {
                 11: "order-001",
@@ -487,7 +521,7 @@ describe("Transaction CSV import", () => {
 
     it("retains identical economic transactions with distinct trade IDs as NEW", () => {
         // Start with two valid transactions.
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
 
         const lines = originalCsv.split("\n");
         const secondFields = lines[1].split(",");
@@ -575,7 +609,7 @@ describe("Transaction CSV import", () => {
 
     //Tests 11–14: application and auditability
     it("applies only NEW rows and skips duplicate rows", () => {
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
         const lines = originalCsv.split("\n");
         const duplicateFields = lines[1].split(",");
 
@@ -636,7 +670,7 @@ describe("Transaction CSV import", () => {
     });
 
     it("blocks application when conflict or review rows exist", () => {
-        const originalCsv = twoValidZerodhaTransactionsCsv();
+        const originalCsv = twoValidMutualFundTransactionsCsv();
 
         // Establish the original execution identities.
         importService.stageCsv(userId, portfolioId, originalCsv);
@@ -2027,7 +2061,7 @@ describe("Transaction CSV import", () => {
     });
 
     it("rolls back all changes when applying a staged batch encounters insufficient holdings", () => {
-        const csv = zerodhaBuyThenSellCsv();
+        const csv = mutualFundBuyThenSellCsv();
 
         const staged = importService.stageCsv(userId, portfolioId, csv);
 
@@ -2273,7 +2307,7 @@ describe("Transaction CSV import", () => {
         );
 
         // Use the real adapter to establish the expected adapted records.
-        const adapter = new ZerodhaTransactionAdapter(
+        const adapter = new ZerodhaMutualFundTransactionAdapter(
             new SecurityRepository(db)
         );
         const adaptedTransactions = adapter.adapt(csv);
