@@ -476,7 +476,7 @@ describe("Transaction CSV import", () => {
 
         duplicateFields[7] = "zerodha-duplicate.csv";
         duplicateFields[8] = "22";
-        lines[8] = duplicateFields.join(",");
+        lines[2] = duplicateFields.join(",");
 
         const staged = importService.stageCsv(
             userId,
@@ -1162,6 +1162,10 @@ describe("Transaction CSV import", () => {
 
         expect(iciciPurchases).toHaveLength(2);
         expect(new Set(iciciPurchases.map(item => item.source_row)).size).toBe(2);
+
+        expect(
+            new Set(iciciPurchases.map(item => item.source_row_number)).size
+        ).toBe(2);
 
         // Verify exactly one staged batch and 477 persisted items.
         expect(
