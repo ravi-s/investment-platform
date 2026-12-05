@@ -466,4 +466,136 @@ describe("TransactionImportBatchItemRepository", () => {
             duplicate_of_item_id: null,
         });
     });
+
+
+    it("finds execution identity matches in the same portfolio and provider", () => {
+        const content_hash: string = "h".repeat(64);
+        const batch = batchRepository.create(
+            userId,
+            portfolioId,
+            content_hash,
+            "ZERODHA",
+            "MUTUAL_FUND_TRANSACTIONS"
+        );
+
+        itemRepository.createMany(batch.id, [
+            {
+                source_row: 2,
+                transaction_date: "2026-05-05",
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 100,
+                trade_id: "TRADE-001",
+                classification: "NEW",
+            },
+        ]);
+
+        const matches = itemRepository.findByExecutionIdentity(
+            portfolioId,
+            "ZERODHA",
+            "TRADE-001"
+        );
+
+        expect(matches).toHaveLength(1);
+        expect(matches[0]).toMatchObject({
+            batch_id: batch.id,
+            trade_id: "TRADE-001",
+            batch_status: "STAGED",
+        });
+    });
+
+    it("excludes execution matches from rejected batches", () => {
+        const content_hash: string = "h".repeat(64);
+        const batch = batchRepository.create(
+            userId,
+            portfolioId,
+            content_hash,
+            "ZERODHA",
+            "MUTUAL_FUND_TRANSACTIONS"
+        );
+
+        itemRepository.createMany(batch.id, [
+            {
+                source_row: 2,
+                transaction_date: "2026-05-05",
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 100,
+                trade_id: "TRADE-002",
+                classification: "NEW",
+            },
+        ]);
+
+        batchRepository.transitionStatus(batch.id, "REJECTED");
+
+        const matches = itemRepository.findByExecutionIdentity(
+            portfolioId,
+            "ZERODHA",
+            "TRADE-002"
+        );
+
+        expect(matches).toHaveLength(0);
+    });
+
+    it("returns applied execution matches before staged matches", () => {
+        const content_hash1: string = "h".repeat(64);
+        const content_hash2: string = "i".repeat(64);
+        const stagedBatch = batchRepository.create(
+            userId,
+            portfolioId,
+            content_hash1,
+            "ZERODHA",
+            "MUTUAL_FUND_TRANSACTIONS"
+        );
+
+        const appliedBatch = batchRepository.create(
+            userId,
+            portfolioId,
+            content_hash2,
+            "ZERODHA",
+            "MUTUAL_FUND_TRANSACTIONS"
+        );
+
+        itemRepository.createMany(stagedBatch.id, [
+            {
+                source_row: 2,
+                transaction_date: "2026-05-05",
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 100,
+                trade_id: "TRADE-003",
+                classification: "NEW",
+            },
+        ]);
+
+        itemRepository.createMany(appliedBatch.id, [
+            {
+                source_row: 2,
+                transaction_date: "2026-05-05",
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 100,
+                trade_id: "TRADE-003",
+                classification: "NEW",
+            },
+        ]);
+
+        batchRepository.transitionStatus(appliedBatch.id, "APPLIED");
+
+        const matches = itemRepository.findByExecutionIdentity(
+            portfolioId,
+            "ZERODHA",
+            "TRADE-003"
+        );
+
+        expect(matches).toHaveLength(2);
+        expect(matches.map(match => match.batch_status)).toEqual([
+            "APPLIED",
+            "STAGED",
+        ]);
+    });
 });

@@ -38,6 +38,11 @@ export type NewTransactionImportBatchItem = {
     duplicate_of_item_id?: number | null;
 };
 
+export type ExistingExecutionMatch =
+    TransactionImportBatchItem & {
+        batch_status: "STAGED" | "APPLIED";
+    };
+
 export class TransactionImportBatchItemRepository {
     /** Creates a repository backed by the provided SQLite database. */
     constructor(private readonly db: Database.Database) { }
@@ -188,5 +193,61 @@ export class TransactionImportBatchItemRepository {
 
             return this.findByBatchId(batchId);
         })();
+    }
+
+    /**
+ * Finds existing occurrences of a provider execution identity
+ * within a portfolio.
+ *
+ * Rejected batches are excluded because their transactions are
+ * no longer pending application.
+ *
+ * @param portfolioId The portfolio containing the execution.
+ * @param provider The transaction source/provider.
+ * @param tradeId The provider-assigned execution identifier.
+ * @returns Matching items from STAGED or APPLIED batches.
+ */
+    findByExecutionIdentity(
+        portfolioId: number,
+        provider: "ZERODHA",
+        tradeId: string
+    ): ExistingExecutionMatch[] {
+        return this.db
+            .prepare(`
+            SELECT
+                item.id,
+                item.batch_id,
+                item.source_row,
+                item.transaction_date,
+                item.security_id,
+                item.type,
+                item.quantity,
+                item.price,
+                item.source_file,
+                item.source_row_number,
+                item.isin,
+                item.trade_id,
+                item.order_id,
+                item.transaction_id,
+                item.classification,
+                item.classification_reason,
+                item.duplicate_of_item_id,
+                batch.status AS batch_status
+            FROM transaction_import_batch_items AS item
+            INNER JOIN transaction_import_batches AS batch
+                ON batch.id = item.batch_id
+            WHERE batch.portfolio_id = ?
+              AND batch.provider = ?
+              AND batch.status IN ('STAGED', 'APPLIED')
+              AND item.trade_id = ?
+            ORDER BY
+                CASE batch.status
+                    WHEN 'APPLIED' THEN 0
+                    WHEN 'STAGED' THEN 1
+                END,
+                batch.id,
+                item.source_row
+        `)
+            .all(portfolioId, provider, tradeId) as ExistingExecutionMatch[];
     }
 }
