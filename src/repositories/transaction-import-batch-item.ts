@@ -16,6 +16,9 @@ export type TransactionImportBatchItem = {
     trade_id: string | null;
     order_id: string | null;
     transaction_id: number | null;
+    classification: "NEW" | "DUPLICATE_APPLIED" | "DUPLICATE_STAGED" | "IDENTITY_CONFLICT" | "REVIEW_REQUIRED";
+    classification_reason: string | null;
+    duplicate_of_item_id: number | null;
 };
 
 export type NewTransactionImportBatchItem = {
@@ -30,6 +33,9 @@ export type NewTransactionImportBatchItem = {
     isin?: string | null;
     trade_id?: string | null;
     order_id?: string | null;
+    classification?: TransactionImportBatchItem["classification"];
+    classification_reason?: string | null;
+    duplicate_of_item_id?: number | null;
 };
 
 export class TransactionImportBatchItemRepository {
@@ -58,13 +64,42 @@ export class TransactionImportBatchItemRepository {
                     isin,
                     trade_id,
                     order_id,
-                    transaction_id
-                    
+                    transaction_id,
+                    classification,
+                    classification_reason,
+                    duplicate_of_item_id
                 FROM transaction_import_batch_items
                 WHERE batch_id = ?
                 ORDER BY source_row
             `)
             .all(batchId) as TransactionImportBatchItem[];
+    }
+
+    /**
+     * Updates an item's classification and duplicate reference.
+     * @throws If the item does not exist or a database constraint is violated.
+     */
+    updateClassification(
+        itemId: number,
+        classification: TransactionImportBatchItem["classification"],
+        classificationReason: string | null,
+        duplicateOfItemId: number | null
+    ): void {
+        const result = this.db
+            .prepare(`
+                UPDATE transaction_import_batch_items
+                SET classification = ?,
+                    classification_reason = ?,
+                    duplicate_of_item_id = ?
+                WHERE id = ?
+            `)
+            .run(classification, classificationReason, duplicateOfItemId, itemId);
+
+        if (result.changes !== 1) {
+            throw new Error(
+                `Failed to update classification for transaction import batch item ${itemId}: item not found`
+            );
+        }
     }
 
     /**
@@ -96,6 +131,7 @@ export class TransactionImportBatchItemRepository {
      * Inserts multiple items for a batch atomically.
      * @param batchId The ID of the batch to associate with the items.
      * @param items The item data to insert.
+     * Classification defaults to REVIEW_REQUIRED unless explicitly supplied.
      * @returns All items for the batch after insertion, or an empty array if
      * no items were provided.
      */
@@ -121,10 +157,13 @@ export class TransactionImportBatchItemRepository {
                 source_row_number,
                 isin,
                 trade_id,
-                order_id
+                order_id,
+                classification,
+                classification_reason,
+                duplicate_of_item_id
             )
             
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `);
 
             for (const item of items) {
@@ -141,6 +180,9 @@ export class TransactionImportBatchItemRepository {
                     item.isin ?? null,
                     item.trade_id ?? null,
                     item.order_id ?? null,
+                    item.classification ?? "REVIEW_REQUIRED",
+                    item.classification_reason ?? null,
+                    item.duplicate_of_item_id ?? null,
                 );
             }
 

@@ -332,6 +332,52 @@ describe("TransactionImportBatchItemRepository", () => {
         expect(itemRepository.findByBatchId(batchId)).toEqual(items);
     });
 
+    it("preserves review-required items and persists explicitly supplied classification metadata", () => {
+        const existingItem = createItem(2);
+        const items = itemRepository.createMany(batchId, [
+            {
+                source_row: 3,
+                transaction_date: "2026-10-01",
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 2500,
+                classification: "NEW",
+            },
+            {
+                source_row: 4,
+                transaction_date: "2026-10-01",
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 2500,
+                classification: "DUPLICATE_STAGED",
+                classification_reason: "Matching staged item",
+                duplicate_of_item_id: existingItem.id,
+            },
+        ]);
+
+        expect(items).toMatchObject([
+            {
+                id: existingItem.id,
+                classification: "REVIEW_REQUIRED",
+                classification_reason: null,
+                duplicate_of_item_id: null,
+            },
+            {
+                classification: "NEW",
+                classification_reason: null,
+                duplicate_of_item_id: null,
+            },
+            {
+                classification: "DUPLICATE_STAGED",
+                classification_reason: "Matching staged item",
+                duplicate_of_item_id: existingItem.id,
+            },
+        ]);
+        expect(itemRepository.findByBatchId(batchId)).toEqual(items);
+    });
+
     it("persists and retrieves row classification fields", () => {
         const originalItem = createItem(2);
         const duplicateBatchId = batchRepository.create(
@@ -356,7 +402,6 @@ describe("TransactionImportBatchItemRepository", () => {
             order_id: "ORDER456",
         }])[0]!;
 
-        // @ts-expect-error Classification fields will be added in the GREEN step.
         itemRepository.updateClassification(
             duplicateItem.id,
             "DUPLICATE_STAGED",
@@ -377,8 +422,9 @@ describe("TransactionImportBatchItemRepository", () => {
 
     it("persists NEW classification without a reason or duplicate reference", () => {
         const item = createItem(2);
+        const originalItem = createItem(3);
+        itemRepository.updateClassification(item.id, "DUPLICATE_STAGED", "Duplicate", originalItem.id);
 
-        // @ts-expect-error Classification fields will be added in the GREEN step.
         itemRepository.updateClassification(
             item.id,
             "NEW",
@@ -398,13 +444,26 @@ describe("TransactionImportBatchItemRepository", () => {
 
     it("throws when updating classification for a nonexistent item", () => {
         expect(() =>
-            // @ts-expect-error Classification fields will be added in the GREEN step.
             itemRepository.updateClassification(
                 999999,
                 "NEW",
                 null,
                 null
             )
-        ).toThrow();
+        ).toThrow(/item not found/);
+    });
+
+    it("preserves classification when a duplicate reference violates the foreign key", () => {
+        const item = createItem(2);
+
+        expect(() =>
+            itemRepository.updateClassification(item.id, "DUPLICATE_STAGED", "Duplicate", 999999)
+        ).toThrow(/FOREIGN KEY constraint failed/);
+        expect(itemRepository.findByBatchId(batchId)[0]).toMatchObject({
+            id: item.id,
+            classification: "REVIEW_REQUIRED",
+            classification_reason: null,
+            duplicate_of_item_id: null,
+        });
     });
 });
