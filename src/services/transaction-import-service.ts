@@ -22,6 +22,42 @@ type CsvTransaction = {
     price: number;
 };
 
+type ExecutionDetails = {
+    transactionDate: string;
+    securityId: number;
+    type: TransactionType;
+    quantity: number;
+    price: number;
+};
+
+type StagingClassification =
+    | "NEW"
+    | "DUPLICATE_APPLIED"
+    | "DUPLICATE_STAGED"
+    | "IDENTITY_CONFLICT"
+    | "REVIEW_REQUIRED";
+
+type StagingClassificationResult = {
+    classification: StagingClassification;
+    classificationReason: string | null;
+    duplicateOfItemId: number | null;
+    duplicateOfSourceRow: number | null;
+};
+
+function sameExecutionDetails(
+    left: ExecutionDetails,
+    right: ExecutionDetails
+): boolean {
+    return (
+        left.transactionDate === right.transactionDate &&
+        left.securityId === right.securityId &&
+        left.type === right.type &&
+        left.quantity === right.quantity &&
+        left.price === right.price
+    );
+}
+
+
 /** Identifies failures caused by malformed CSV input or invalid CSV values. */
 export class CsvImportValidationError extends Error {
     constructor(message: string) {
@@ -223,10 +259,12 @@ export class TransactionImportService {
         })();
     }
 
+
     /**
      * Adapts and persists historical transactions as a staged import batch.
-     * Preserves the original source provenance without creating financial
-     * transactions or recording the file in import history.
+     * Classifies execution identities before persisting the batch items.
+     * Preserves source provenance without creating financial transactions
+     * or recording the file in import history.
      */
     stageCsv(userId: number, portfolioId: number, csv: string) {
         return this.db.transaction(() => {
@@ -239,6 +277,7 @@ export class TransactionImportService {
             const adapter = new ZerodhaMutualFundTransactionAdapter(
                 new SecurityRepository(this.db)
             );
+
             const transactions = adapter.adapt(csv);
 
             if (transactions.length === 0) {
@@ -262,32 +301,205 @@ export class TransactionImportService {
                 throw new Error("CSV file has already been imported or staged");
             }
 
+            /*
+             * Classify before creating the new batch.
+             *
+             * This ensures findByExecutionIdentity() only sees previously
+             * staged/applied batches, never the batch currently being built.
+             */
+            const firstInFile = new Map<
+                string,
+                {
+                    transaction: ExecutionDetails;
+                    sourceRow: number;
+                }
+            >();
+
+            const classifications: StagingClassificationResult[] =
+                transactions.map(transaction => {
+                    const tradeId = transaction.tradeId?.trim() || null;
+
+                    if (!tradeId) {
+                        return {
+                            classification: "REVIEW_REQUIRED",
+                            classificationReason:
+                                "Trade ID is missing; manual review is required.",
+                            duplicateOfItemId: null,
+                            duplicateOfSourceRow: null,
+                        };
+                    }
+
+                    const currentFileMatch = firstInFile.get(tradeId);
+
+                    if (currentFileMatch) {
+                        const identical = sameExecutionDetails(
+                            transaction,
+                            currentFileMatch.transaction
+                        );
+
+                        return {
+                            classification: identical
+                                ? "DUPLICATE_STAGED"
+                                : "IDENTITY_CONFLICT",
+                            classificationReason: identical
+                                ? "Trade ID is repeated earlier in this staged file."
+                                : "Trade ID is repeated with different transaction details in this file.",
+                            duplicateOfItemId: null,
+                            duplicateOfSourceRow: currentFileMatch.sourceRow,
+                        };
+                    }
+
+                    // Record the first occurrence so later rows with the
+                    // same trade ID can reference it.
+                    firstInFile.set(tradeId, {
+                        transaction,
+                        sourceRow: transaction.sourceRow,
+                    });
+
+                    const existingMatches =
+                        this.transactionImportBatchItemRepository
+                            .findByExecutionIdentity(
+                                portfolioId,
+                                "ZERODHA",
+                                tradeId
+                            );
+
+                    const existing = existingMatches[0];
+
+                    if (!existing) {
+                        return {
+                            classification: "NEW",
+                            classificationReason: null,
+                            duplicateOfItemId: null,
+                            duplicateOfSourceRow: null,
+                        };
+                    }
+
+                    const identical = sameExecutionDetails(
+                        transaction,
+                        {
+                            transactionDate: existing.transaction_date,
+                            securityId: existing.security_id,
+                            type: existing.type,
+                            quantity: existing.quantity,
+                            price: existing.price,
+                        }
+                    );
+
+                    if (!identical) {
+                        return {
+                            classification: "IDENTITY_CONFLICT",
+                            classificationReason:
+                                "Trade ID matches an existing execution but transaction details differ.",
+                            duplicateOfItemId: existing.id,
+                            duplicateOfSourceRow: null,
+                        };
+                    }
+
+                    return {
+                        classification:
+                            existing.batch_status === "APPLIED"
+                                ? "DUPLICATE_APPLIED"
+                                : "DUPLICATE_STAGED",
+                        classificationReason:
+                            existing.batch_status === "APPLIED"
+                                ? "Execution already exists in an applied batch."
+                                : "Execution already exists in a staged batch.",
+                        duplicateOfItemId: existing.id,
+                        duplicateOfSourceRow: null,
+                    };
+                });
+
             const batch = this.transactionImportBatchRepository.create(
                 userId,
                 portfolioId,
-                contentHash
+                contentHash,
+                "ZERODHA",
+                "MUTUAL_FUND_TRANSACTIONS"
             );
 
             const items = this.transactionImportBatchItemRepository.createMany(
                 batch.id,
-                transactions.map(transaction => ({
-                    source_row: transaction.sourceRow,
-                    transaction_date: transaction.transactionDate,
-                    security_id: transaction.securityId,
-                    type: transaction.type,
-                    quantity: transaction.quantity,
-                    price: transaction.price,
-                    source_file: transaction.sourceFile,
-                    source_row_number: transaction.sourceRowNumber,
-                    isin: transaction.isin,
-                    trade_id: transaction.tradeId,
-                    order_id: transaction.orderId,
-                }))
+                transactions.map((transaction, index) => {
+                    const result = classifications[index];
+
+                    if (!result) {
+                        throw new Error(
+                            `Missing staging classification for source row ${transaction.sourceRow}`
+                        );
+                    }
+                    return {
+                        source_row: transaction.sourceRow,
+                        transaction_date: transaction.transactionDate,
+                        security_id: transaction.securityId,
+                        type: transaction.type,
+                        quantity: transaction.quantity,
+                        price: transaction.price,
+                        source_file: transaction.sourceFile,
+                        source_row_number: transaction.sourceRowNumber,
+                        isin: transaction.isin,
+                        trade_id: transaction.tradeId,
+                        order_id: transaction.orderId,
+                        classification: result.classification,
+                        classification_reason: result.classificationReason,
+                        duplicate_of_item_id: result.duplicateOfItemId,
+                    };
+                })
             );
 
-            return { batch, items };
+            /*
+             * Resolve references to earlier rows in this same batch.
+             * Item IDs are only available after createMany() has persisted them.
+             */
+            const itemBySourceRow = new Map(
+                items.map(item => [item.source_row, item])
+            );
+
+            transactions.forEach((transaction, index) => {
+                const result = classifications[index];
+
+                if (!result) {
+                    throw new Error(
+                        `Missing staging classification for source row ${transaction.sourceRow}`
+                    );
+                }
+                if (result.duplicateOfSourceRow === null) {
+                    return;
+                }
+
+                const currentItem = itemBySourceRow.get(
+                    transaction.sourceRow
+                );
+
+                const originalItem = itemBySourceRow.get(
+                    result.duplicateOfSourceRow
+                );
+
+                if (!currentItem || !originalItem) {
+                    throw new Error(
+                        "Unable to resolve duplicate transaction import item reference"
+                    );
+                }
+
+                this.transactionImportBatchItemRepository.updateClassification(
+                    currentItem.id,
+                    result.classification,
+                    result.classificationReason,
+                    originalItem.id
+                );
+            });
+
+            // Return the persisted classifications and resolved references.
+            return {
+                batch,
+                items:
+                    this.transactionImportBatchItemRepository.findByBatchId(
+                        batch.id
+                    ),
+            };
         })();
     }
+
 
     /**
      * Applies a previously staged transaction import batch atomically.
