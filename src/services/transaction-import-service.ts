@@ -501,9 +501,14 @@ export class TransactionImportService {
     }
 
 
+
     /**
      * Applies a previously staged transaction import batch atomically.
-     * Transactions, item associations, holdings, import history, and batch
+     *
+     * Revalidates execution identities against other STAGED and APPLIED
+     * batches, updates duplicate classifications, and applies only NEW items.
+     *
+     * Transactions, holdings, item associations, import history, and batch
      * status changes are committed together or rolled back together.
      */
     applyStagedBatch(
@@ -539,35 +544,181 @@ export class TransactionImportService {
                 throw new Error("Import batch contains no transactions");
             }
 
-            const importedTransactions = items.map(item => {
-                const transaction = this.transactionService.create(
-                    portfolioId,
-                    item.security_id,
-                    item.type,
-                    item.quantity,
-                    item.price,
-                    item.transaction_date
+            // Conflicts and rows requiring manual review block the entire batch.
+            if (
+                items.some(
+                    item =>
+                        item.classification === "IDENTITY_CONFLICT" ||
+                        item.classification === "REVIEW_REQUIRED"
+                )
+            ) {
+                throw new Error(
+                    "Import batch contains identity conflicts or rows requiring review"
                 );
+            }
 
+            const currentBatchItemIds = new Set(
+                items.map(item => item.id)
+            );
+
+            /*
+             * Revalidate NEW and externally duplicated rows.
+             *
+             * Duplicates referencing another item in this same batch are
+             * already resolved and must not be matched against themselves.
+             */
+            const revalidatedItems = items.map(item => {
                 if (
-                    typeof transaction !== "object" ||
-                    transaction === null ||
-                    !("id" in transaction) ||
-                    typeof transaction.id !== "number" ||
-                    !Number.isSafeInteger(transaction.id) ||
-                    transaction.id <= 0
+                    item.classification !== "NEW" &&
+                    item.classification !== "DUPLICATE_STAGED"
                 ) {
-                    throw new Error("Created transaction has no valid ID");
+                    return item;
                 }
 
-                this.transactionImportBatchItemRepository.associateWithTransaction(
-                    item.id,
-                    transaction.id
+                const isDuplicateWithinCurrentBatch =
+                    item.classification === "DUPLICATE_STAGED" &&
+                    item.duplicate_of_item_id !== null &&
+                    currentBatchItemIds.has(item.duplicate_of_item_id);
+
+                if (isDuplicateWithinCurrentBatch) {
+                    return item;
+                }
+
+                if (!item.trade_id) {
+                    throw new Error(
+                        `Transaction import item ${item.id} has no trade ID`
+                    );
+                }
+
+                const existingMatches =
+                    this.transactionImportBatchItemRepository
+                        .findByExecutionIdentity(
+                            portfolioId,
+                            "ZERODHA",
+                            item.trade_id
+                        );
+
+                /*
+                 * Exclude the current batch and previously classified
+                 * duplicate/conflict rows. Only canonical NEW items represent
+                 * actual executions in another batch.
+                 *
+                 * The repository orders APPLIED matches before STAGED ones.
+                 */
+                const canonicalMatches = existingMatches.filter(
+                    match =>
+                        match.batch_id !== batchId &&
+                        match.classification === "NEW"
                 );
 
-                return transaction;
+                const itemDetails: ExecutionDetails = {
+                    transactionDate: item.transaction_date,
+                    securityId: item.security_id,
+                    type: item.type,
+                    quantity: item.quantity,
+                    price: item.price,
+                };
+
+                /*
+                 * A provider execution identity must not resolve to different
+                 * economic details in another canonical execution.
+                 */
+                for (const existing of canonicalMatches) {
+                    const identical = sameExecutionDetails(
+                        itemDetails,
+                        {
+                            transactionDate: existing.transaction_date,
+                            securityId: existing.security_id,
+                            type: existing.type,
+                            quantity: existing.quantity,
+                            price: existing.price,
+                        }
+                    );
+
+                    if (!identical) {
+                        throw new Error(
+                            `Execution identity conflict detected for trade ID ${item.trade_id}`
+                        );
+                    }
+                }
+
+                // The first match is preferred because repository ordering
+                // puts APPLIED batches before STAGED batches.
+                const existing = canonicalMatches[0];
+
+                const nextClassification: StagingClassification =
+                    !existing
+                        ? "NEW"
+                        : existing.batch_status === "APPLIED"
+                            ? "DUPLICATE_APPLIED"
+                            : "DUPLICATE_STAGED";
+
+                const nextReason =
+                    !existing
+                        ? null
+                        : existing.batch_status === "APPLIED"
+                            ? "Execution already exists in an applied batch."
+                            : "Execution already exists in a staged batch.";
+
+                const nextDuplicateOfItemId = existing?.id ?? null;
+
+                if (
+                    item.classification !== nextClassification ||
+                    item.classification_reason !== nextReason ||
+                    item.duplicate_of_item_id !== nextDuplicateOfItemId
+                ) {
+                    this.transactionImportBatchItemRepository.updateClassification(
+                        item.id,
+                        nextClassification,
+                        nextReason,
+                        nextDuplicateOfItemId
+                    );
+                }
+
+                return {
+                    ...item,
+                    classification: nextClassification,
+                    classification_reason: nextReason,
+                    duplicate_of_item_id: nextDuplicateOfItemId,
+                };
             });
 
+            /*
+             * Only NEW rows create financial transactions.
+             * Duplicate rows remain in the batch for provenance and audit.
+             */
+            const importedTransactions = revalidatedItems
+                .filter(item => item.classification === "NEW")
+                .map(item => {
+                    const transaction = this.transactionService.create(
+                        portfolioId,
+                        item.security_id,
+                        item.type,
+                        item.quantity,
+                        item.price,
+                        item.transaction_date
+                    );
+
+                    if (
+                        typeof transaction !== "object" ||
+                        transaction === null ||
+                        !("id" in transaction) ||
+                        typeof transaction.id !== "number" ||
+                        !Number.isSafeInteger(transaction.id) ||
+                        transaction.id <= 0
+                    ) {
+                        throw new Error("Created transaction has no valid ID");
+                    }
+
+                    this.transactionImportBatchItemRepository.associateWithTransaction(
+                        item.id,
+                        transaction.id
+                    );
+
+                    return transaction;
+                });
+
+            // Record the applied file even when all its rows were duplicates.
             this.importHistoryRepository.create(
                 userId,
                 portfolioId,

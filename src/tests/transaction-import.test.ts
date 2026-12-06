@@ -162,7 +162,7 @@ describe("Transaction CSV import", () => {
 
         expect(result.items).toHaveLength(2);
 
-        expect(result.items[0]).toMatchObject({
+        expect(result.items[0]!).toMatchObject({
             trade_id: "trade-001",
             classification: "NEW",
             classification_reason: null,
@@ -201,7 +201,7 @@ describe("Transaction CSV import", () => {
 
         expect(duplicate.items).toHaveLength(2);
 
-        expect(duplicate.items[0]).toMatchObject({
+        expect(duplicate.items[0]!).toMatchObject({
             trade_id: "trade-001",
             classification: "DUPLICATE_APPLIED",
             duplicate_of_item_id: original.items[0]?.id,
@@ -236,7 +236,7 @@ describe("Transaction CSV import", () => {
         expect(duplicate.items[0]).toMatchObject({
             trade_id: "trade-001",
             classification: "DUPLICATE_STAGED",
-            duplicate_of_item_id: original.items[0].id,
+            duplicate_of_item_id: original.items[0]!.id,
         });
     });
 
@@ -255,7 +255,7 @@ describe("Transaction CSV import", () => {
 
 
         const conflictingLines = originalCsv.split("\n");
-        const conflictingFields = conflictingLines[1].split(",");
+        const conflictingFields = conflictingLines[1]!.split(",");
 
         // Preserve trade identity, but change the economic details.
         conflictingFields[3] = "11";  // quantity
@@ -282,10 +282,9 @@ describe("Transaction CSV import", () => {
             classification: "IDENTITY_CONFLICT",
         });
 
-        expect(conflicting.items[0].classification_reason).toEqual(
-            expect.any(String)
-        );
-        expect(conflicting.items[0].classification_reason.length).toBeGreaterThan(0);
+        const classificationReason = conflicting.items[0]?.classification_reason;
+        expect(classificationReason).toEqual(expect.any(String));
+        expect(classificationReason?.length).toBeGreaterThan(0);
     });
 
     it("classifies a row without a trade ID as REVIEW_REQUIRED", () => {
@@ -293,7 +292,7 @@ describe("Transaction CSV import", () => {
             twoValidMutualFundTransactionsCsv(),
             0,
             {
-                10: "",
+                5: "",
             }
         );
 
@@ -306,10 +305,10 @@ describe("Transaction CSV import", () => {
             classification: "REVIEW_REQUIRED",
         });
 
-        expect(result.items[0].classification_reason).toEqual(
+        expect(result.items[0]?.classification_reason).toEqual(
             expect.any(String)
         );
-        expect(result.items[0].classification_reason.length).toBeGreaterThan(0);
+        expect(result.items[0]?.classification_reason?.length).toBeGreaterThan(0);
 
         // The second row has a valid trade ID and remains NEW.
         expect(result.items[1]).toMatchObject({
@@ -321,7 +320,7 @@ describe("Transaction CSV import", () => {
         const originalCsv = twoValidMutualFundTransactionsCsv();
         const lines = originalCsv.split("\n");
 
-        const duplicateFields = lines[1].split(",");
+        const duplicateFields = lines[1]!.split(",");
 
         // Preserve the same execution identity and normalized details.
         // Change source metadata so the two source rows remain distinguishable.
@@ -344,7 +343,7 @@ describe("Transaction CSV import", () => {
         expect(result.items[1]).toMatchObject({
             trade_id: "trade-001",
             classification: "DUPLICATE_STAGED",
-            duplicate_of_item_id: result.items[0].id,
+            duplicate_of_item_id: result.items[0]!.id,
         });
 
         // Both source records remain independently auditable.
@@ -385,7 +384,7 @@ describe("Transaction CSV import", () => {
         const originalCsv = twoValidMutualFundTransactionsCsv();
 
         const lines = originalCsv.split("\n");
-        const secondFields = lines[1].split(",");
+        const secondFields = lines[1]!.split(",");
 
         // Preserve all economic attributes, but give the second row
         // a distinct execution identity and source provenance.
@@ -404,7 +403,7 @@ describe("Transaction CSV import", () => {
         expect(result.items).toHaveLength(2);
 
         // Both transactions have identical economic attributes.
-        expect(result.items[0]).toMatchObject({
+        expect(result.items[0]!).toMatchObject({
             classification: "NEW",
             type: "BUY",
             transaction_date: "2026-10-01",
@@ -412,7 +411,7 @@ describe("Transaction CSV import", () => {
             price: 2500,
         });
 
-        expect(result.items[1]).toMatchObject({
+        expect(result.items[1]!).toMatchObject({
             classification: "NEW",
             type: "BUY",
             transaction_date: "2026-10-01",
@@ -421,9 +420,9 @@ describe("Transaction CSV import", () => {
         });
 
         // Their execution identities must remain distinct.
-        expect(result.items[0].trade_id).toBe("trade-001");
-        expect(result.items[1].trade_id).toBe("trade-distinct-002");
-        expect(result.items[0].trade_id).not.toBe(result.items[1].trade_id);
+        expect(result.items[0]!.trade_id).toBe("trade-001");
+        expect(result.items[1]!.trade_id).toBe("trade-distinct-002");
+        expect(result.items[0]!.trade_id).not.toBe(result.items[1]!.trade_id);
     });
 
     it("retains both distinct ICICI purchases on 2026-05-05 as NEW", async () => {
@@ -472,7 +471,7 @@ describe("Transaction CSV import", () => {
     it("applies only NEW rows and skips duplicate rows", () => {
         const originalCsv = twoValidMutualFundTransactionsCsv();
         const lines = originalCsv.split("\n");
-        const duplicateFields = lines[1].split(",");
+        const duplicateFields = lines[1]!.split(",");
 
         duplicateFields[7] = "zerodha-duplicate.csv";
         duplicateFields[8] = "22";
@@ -521,7 +520,7 @@ describe("Transaction CSV import", () => {
         expect(items).toEqual([
             {
                 classification: "NEW",
-                transaction_id: applied[0].id,
+                transaction_id: applied[0]!.id,
             },
             {
                 classification: "DUPLICATE_STAGED",
@@ -564,8 +563,8 @@ describe("Transaction CSV import", () => {
             blockedCsv
         );
 
-        expect(staged.items[0].classification).toBe("IDENTITY_CONFLICT");
-        expect(staged.items[1].classification).toBe("REVIEW_REQUIRED");
+        expect(staged.items[0]!.classification).toBe("IDENTITY_CONFLICT");
+        expect(staged.items[1]!.classification).toBe("REVIEW_REQUIRED");
 
         expect(() =>
             importService.applyStagedBatch(
