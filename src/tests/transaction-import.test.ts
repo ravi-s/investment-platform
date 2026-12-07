@@ -1233,4 +1233,286 @@ describe("Transaction CSV import", () => {
             without_transaction_id: 477,
         });
     });
+
+    it.each(["REJECTED", "APPLIED"] as const)(
+        "revalidates a staged duplicate when the original batch becomes %s",
+        originalStatus => {
+            const originalCsv = twoValidMutualFundTransactionsCsv();
+
+            const original = importService.stageCsv(
+                userId,
+                portfolioId,
+                originalCsv
+            );
+
+            const duplicateCsv = originalCsv.replaceAll(
+                "zerodha-test.csv",
+                "zerodha-reimport.csv"
+            );
+
+            const duplicate = importService.stageCsv(
+                userId,
+                portfolioId,
+                duplicateCsv
+            );
+
+            // Both rows initially reference the original staged batch.
+            expect(
+                duplicate.items.map(item => item.classification)
+            ).toEqual([
+                "DUPLICATE_STAGED",
+                "DUPLICATE_STAGED",
+            ]);
+
+            expect(
+                duplicate.items.map(item => item.duplicate_of_item_id)
+            ).toEqual([
+                original.items[0]!.id,
+                original.items[1]!.id,
+            ]);
+
+            if (originalStatus === "REJECTED") {
+                // Establish the rejected state for this revalidation test.
+                db.prepare(`
+                UPDATE transaction_import_batches
+                SET status = 'REJECTED'
+                WHERE id = ?
+            `).run(original.batch.id);
+
+                expect(
+                    db.prepare(`
+                    SELECT status
+                    FROM transaction_import_batches
+                    WHERE id = ?
+                `).get(original.batch.id)
+                ).toEqual({ status: "REJECTED" });
+            } else {
+                // Apply the original batch through the public service API.
+                importService.applyStagedBatch(
+                    userId,
+                    portfolioId,
+                    original.batch.id
+                );
+
+                expect(
+                    db.prepare(`
+                    SELECT status
+                    FROM transaction_import_batches
+                    WHERE id = ?
+                `).get(original.batch.id)
+                ).toEqual({ status: "APPLIED" });
+            }
+
+            // Applying the second batch must revalidate its classifications.
+            const applied = importService.applyStagedBatch(
+                userId,
+                portfolioId,
+                duplicate.batch.id
+            );
+
+            const expectedNewTransactions =
+                originalStatus === "REJECTED" ? 2 : 0;
+
+            expect(applied).toHaveLength(expectedNewTransactions);
+
+            expect(
+                db.prepare(`
+                SELECT COUNT(*) AS count
+                FROM transactions
+                WHERE portfolio_id = ?
+            `).get(portfolioId)
+            ).toEqual({ count: 2 });
+
+            const duplicateItems = db.prepare(`
+            SELECT classification, duplicate_of_item_id, transaction_id
+            FROM transaction_import_batch_items
+            WHERE batch_id = ?
+            ORDER BY source_row
+        `).all(duplicate.batch.id);
+
+            if (originalStatus === "REJECTED") {
+                // The rejected original no longer reserves these trade IDs.
+                // The second batch must now apply both rows as NEW.
+                expect(duplicateItems).toEqual([
+                    {
+                        classification: "NEW",
+                        duplicate_of_item_id: null,
+                        transaction_id: expect.any(Number),
+                    },
+                    {
+                        classification: "NEW",
+                        duplicate_of_item_id: null,
+                        transaction_id: expect.any(Number),
+                    },
+                ]);
+            } else {
+                // The original batch has been applied, so the second batch
+                // must retain duplicate classification and create no transactions.
+                expect(duplicateItems).toEqual([
+                    {
+                        classification: "DUPLICATE_APPLIED",
+                        duplicate_of_item_id: original.items[0]!.id,
+                        transaction_id: null,
+                    },
+                    {
+                        classification: "DUPLICATE_APPLIED",
+                        duplicate_of_item_id: original.items[1]!.id,
+                        transaction_id: null,
+                    },
+                ]);
+            }
+
+            expect(
+                db.prepare(`
+                SELECT status
+                FROM transaction_import_batches
+                WHERE id = ?
+            `).get(duplicate.batch.id)
+            ).toEqual({ status: "APPLIED" });
+        }
+    );
+
+    it("applies a staged batch and marks it as APPLIED", async () => {
+
+        const csv = twoValidMutualFundTransactionsCsv();
+
+
+        // Stage the CSV first.
+        const staged = importService.stageCsv(
+            userId,
+            portfolioId,
+            csv
+        );
+
+        expect(staged.batch.status).toBe("STAGED");
+
+        const itemsBefore = db.prepare(`
+            SELECT source_row, source_file, source_row_number, isin, trade_id, order_id,
+                   security_id, type, quantity, price, transaction_date
+            FROM transaction_import_batch_items
+            WHERE batch_id = ?
+            ORDER BY source_row
+        `).all(staged.batch.id);
+
+        expect(itemsBefore).toEqual([
+            {
+                source_row: 2, source_file: "zerodha-test.csv", source_row_number: 14,
+                isin: "INE000A01011", trade_id: "trade-001", order_id: "order-001",
+                security_id: securityId, type: "BUY", quantity: 10, price: 2500,
+                transaction_date: "2026-10-01",
+            },
+            {
+                source_row: 3, source_file: "zerodha-test.csv", source_row_number: 22,
+                isin: "INE000A01011", trade_id: "trade-002", order_id: "order-002",
+                security_id: securityId, type: "BUY", quantity: 5, price: 2550,
+                transaction_date: "2026-10-03",
+            },
+        ]);
+
+        // Apply the staged batch.
+        const appliedTransactions = importService.applyStagedBatch(
+            userId,
+            portfolioId,
+            staged.batch.id
+        ) as Array<{ id: number }>;
+
+        expect(appliedTransactions).toHaveLength(2);
+
+        // Verify the transactions were created.
+        const transactions = db.prepare(`
+        SELECT security_id, type, quantity, price, transaction_date
+        FROM transactions
+        WHERE portfolio_id = ?
+        ORDER BY transaction_date
+    `).all(portfolioId);
+
+        expect(transactions).toEqual([
+            {
+                security_id: securityId,
+                type: "BUY",
+                quantity: 10,
+                price: 2500,
+                transaction_date: "2026-10-01",
+            },
+            {
+                security_id: securityId,
+                type: "BUY",
+                quantity: 5,
+                price: 2550,
+                transaction_date: "2026-10-03",
+            },
+        ]);
+
+        // Each staged row must retain its provenance and link to its transaction.
+        const itemsAfter = db.prepare(`
+            SELECT *
+            FROM transaction_import_batch_items
+            WHERE batch_id = ?
+            ORDER BY source_row
+        `).all(staged.batch.id) as Array<{
+            source_row: number;
+            source_file: string;
+            source_row_number: number;
+            isin: string;
+            trade_id: string;
+            order_id: string;
+            security_id: number;
+            type: string;
+            quantity: number;
+            price: number;
+            transaction_date: string;
+            transaction_id: number | null;
+        }>;
+
+        expect(itemsAfter.map(({ source_row, source_file, source_row_number, isin,
+            trade_id, order_id, security_id, type, quantity, price, transaction_date }) => ({
+                source_row, source_file, source_row_number, isin, trade_id, order_id,
+                security_id, type, quantity, price, transaction_date,
+            }))).toEqual(itemsBefore);
+
+        expect(itemsAfter).toHaveLength(appliedTransactions.length);
+
+        expect(
+            itemsAfter.map(item => item.transaction_id)
+        ).toEqual(
+            appliedTransactions.map(transaction => transaction.id)
+        );
+
+        expect(
+            new Set(itemsAfter.map(item => item.transaction_id)).size
+        ).toBe(itemsAfter.length);
+
+        // Holdings should reflect both transactions.
+        const holding = db.prepare(`
+        SELECT quantity
+        FROM holdings
+        WHERE portfolio_id = ? AND security_id = ?
+    `).get(portfolioId, securityId);
+
+        expect(holding).toEqual({ quantity: 15 });
+
+        // Import history should be registered using the original CSV hash.
+        const importHistory = db.prepare(`
+        SELECT user_id, portfolio_id, content_hash
+        FROM transaction_imports
+        WHERE user_id = ? AND portfolio_id = ?
+    `).all(userId, portfolioId);
+
+        expect(importHistory).toHaveLength(1);
+        expect(importHistory[0]).toMatchObject({
+            user_id: userId,
+            portfolio_id: portfolioId,
+            content_hash: createHash("sha256").update(csv).digest("hex"),
+        });
+
+        // The batch must now be APPLIED.
+        const batch = db.prepare(`
+        SELECT status, applied_at
+        FROM transaction_import_batches
+        WHERE id = ?
+    `).get(staged.batch.id) as { status: string; applied_at: string | null };
+
+        expect(batch?.status).toBe("APPLIED");
+        expect(batch?.applied_at).not.toBeNull();
+    });
 });
