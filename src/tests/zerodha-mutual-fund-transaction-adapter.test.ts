@@ -6,7 +6,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { runMigrations } from "../db/migration-runner.ts";
 import { SecurityRepository } from "../repositories/security.ts";
-import { ZerodhaMutualFundTransactionAdapter } from "../services/zerodha-mutual-fund-transaction-adapter.ts";
+
+import {
+    MutualFundTransactionValidationError,
+    ZerodhaMutualFundTransactionAdapter,
+} from "../services/zerodha-mutual-fund-transaction-adapter.ts";
 
 describe("ZerodhaMutualFundTransactionAdapter", () => {
     let db: Database.Database;
@@ -397,5 +401,104 @@ describe("ZerodhaMutualFundTransactionAdapter", () => {
         expect(
             new Set(iciciPurchases.map(row => row.sourceRowNumber)).size
         ).toBe(2);
+    });
+
+
+    it("collects validation errors from multiple rows", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "invalid-type", "10", "25",
+                "10001", "20001", "2019.csv", "8", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4", "2026-05-06", "buy", "10", "0",
+                "10002", "20002", "2019.csv", "9", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4", "2026-05-07", "buy", "5", "27",
+                "10003", "20003", "2019.csv", "10", "5",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4", "2026-05-08", "buy", "10", "25",
+                "10004", "20004", "2019.csv", "11", "10",
+                "UNKNOWN_FLAG",
+            ],
+        ]);
+
+        try {
+            adapter.adapt(csv);
+            throw new Error("Expected validation to fail");
+        } catch (error) {
+            expect(error).toBeInstanceOf(
+                MutualFundTransactionValidationError
+            );
+
+            const validationError =
+                error as MutualFundTransactionValidationError;
+
+            expect(validationError.errors).toHaveLength(3);
+
+            expect(
+                validationError.errors.map(item => item.rowNumber)
+            ).toEqual([2, 3, 5]);
+
+            expect(
+                validationError.errors.map(item => item.message)
+            ).toEqual([
+                expect.stringMatching(/transaction type/i),
+                expect.stringMatching(/price/i),
+                expect.stringMatching(/validation_flag/i),
+            ]);
+        }
+    });
+
+    it("reports the original CSV row number for every validation error", () => {
+        const csv = mutualFundCsv([
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "0", "25",
+                "10001", "20001", "2019.csv", "8", "0",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4", "2026-05-06", "buy", "10", "25",
+                "10002", "20002", "2019.csv", "9", "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ],
+            [
+                "INF846K01CX4", "2026-05-07", "buy", "10", "25",
+                "10003", "20003", "2019.csv", "10", "10",
+                "UNKNOWN_FLAG",
+            ],
+        ]);
+
+        try {
+            adapter.adapt(csv);
+            throw new Error("Expected validation to fail");
+        } catch (error) {
+            expect(error).toBeInstanceOf(
+                MutualFundTransactionValidationError
+            );
+
+            const validationError =
+                error as MutualFundTransactionValidationError;
+
+            expect(validationError.errors).toEqual([
+                expect.objectContaining({
+                    rowNumber: 2,
+                    message: expect.stringMatching(/quantity/i),
+                }),
+                expect.objectContaining({
+                    rowNumber: 2,
+                    message: expect.stringMatching(/signed_units/i),
+                }),
+                expect.objectContaining({
+                    rowNumber: 4,
+                    message: expect.stringMatching(/validation_flag/i),
+                }),
+            ]);
+        }
     });
 });

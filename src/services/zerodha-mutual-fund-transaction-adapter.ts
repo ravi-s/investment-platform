@@ -17,6 +17,11 @@ export type AdaptedMutualFundTransaction = {
     orderId: string | null;
 };
 
+export type MutualFundTransactionValidationIssue = {
+    rowNumber: number;
+    message: string;
+};
+
 type ZerodhaMutualFundCsvRow = {
     isin: string;
     trade_date: string;
@@ -51,6 +56,20 @@ const ALLOWED_VALIDATION_FLAGS = new Set([
     "CURRENT_HOLDINGS_ISIN",
 ]);
 
+export class MutualFundTransactionValidationError extends Error {
+    constructor(
+        public readonly errors: MutualFundTransactionValidationIssue[]
+    ) {
+        super(
+            `Mutual-fund CSV validation failed:\n${errors
+                .map(error => `CSV row ${error.rowNumber}: ${error.message}`)
+                .join("\n")}`
+        );
+
+        this.name = "MutualFundTransactionValidationError";
+    }
+}
+
 export class ZerodhaMutualFundTransactionAdapter {
     constructor(
         private readonly securityRepository: SecurityRepository
@@ -81,8 +100,7 @@ export class ZerodhaMutualFundTransactionAdapter {
 
                 if (missingHeaders.length > 0) {
                     throw new Error(
-                        `Invalid mutual-fund report: missing required headers: ${missingHeaders.join(", ")
-                        }`
+                        `Invalid mutual-fund report: missing required headers: ${missingHeaders.join(", ")}`
                     );
                 }
 
@@ -92,110 +110,152 @@ export class ZerodhaMutualFundTransactionAdapter {
             trim: true,
         }) as ZerodhaMutualFundCsvRow[];
 
-        return records.map((row, index) => {
+        const adaptedTransactions: AdaptedMutualFundTransaction[] = [];
+        const errors: MutualFundTransactionValidationIssue[] = [];
+
+        records.forEach((row, index) => {
             const csvRow = index + 2;
 
-            const isin = row.isin?.trim();
+            const addError = (message: string) => {
+                errors.push({
+                    rowNumber: csvRow,
+                    message,
+                });
+            };
+
+            const isin = row.isin?.trim() ?? "";
 
             if (!isin) {
-                throw new Error(`Missing ISIN at CSV row ${csvRow}`);
+                addError("Missing ISIN");
             }
 
-            const security = this.securityRepository.findByIsin(isin);
+            const security = isin
+                ? this.securityRepository.findByIsin(isin)
+                : undefined;
 
-            if (!security) {
-                throw new Error(
-                    `No security found for ISIN ${isin} at CSV row ${csvRow}`
-                );
+            if (isin && !security) {
+                addError(`No security found for ISIN ${isin}`);
             }
 
             const transactionType = row.trade_type?.trim().toLowerCase();
 
-            if (transactionType !== "buy" && transactionType !== "sell") {
-                throw new Error(
-                    `Invalid transaction type at CSV row ${csvRow}`
-                );
+            if (
+                transactionType !== "buy" &&
+                transactionType !== "sell"
+            ) {
+                addError("Invalid transaction type");
             }
 
             const quantity = Number(row.quantity);
             const price = Number(row.price);
             const sourceRowNumber = Number(row.source_row_number);
 
-            // Validate the primary transaction values first.
-            if (!Number.isFinite(quantity) || quantity <= 0) {
-                throw new Error(
-                    `Invalid quantity at CSV row ${csvRow}`
-                );
+            const validQuantity =
+                Number.isFinite(quantity) && quantity > 0;
+
+            if (!validQuantity) {
+                addError("Invalid quantity");
             }
 
-            if (!Number.isFinite(price) || price <= 0) {
-                throw new Error(
-                    `Invalid price at CSV row ${csvRow}`
-                );
+            const validPrice =
+                Number.isFinite(price) && price > 0;
+
+            if (!validPrice) {
+                addError("Invalid price");
             }
 
-            // Validate signed units only after quantity is known to be valid.
             const signedUnits = Number(row.signed_units);
 
             if (
                 !Number.isFinite(signedUnits) ||
+                !validQuantity ||
                 Math.abs(Math.abs(signedUnits) - quantity) > 1e-9
             ) {
-                throw new Error(
-                    `Invalid signed_units at CSV row ${csvRow}`
-                );
+                addError("Invalid signed_units");
+            } else {
+                const expectedSign =
+                    transactionType === "buy" ? 1 : -1;
+
+                if (
+                    (transactionType === "buy" ||
+                        transactionType === "sell") &&
+                    Math.sign(signedUnits) !== expectedSign
+                ) {
+                    addError("Invalid signed_units sign");
+                }
             }
 
-            const expectedSign = transactionType === "buy" ? 1 : -1;
-
-            if (Math.sign(signedUnits) !== expectedSign) {
-                throw new Error(
-                    `Invalid signed_units sign at CSV row ${csvRow}`
-                );
-            }
-
-            if (!ALLOWED_VALIDATION_FLAGS.has(row.validation_flag?.trim())) {
-                throw new Error(
-                    `Invalid validation_flag at CSV row ${csvRow}`
-                );
+            if (
+                !ALLOWED_VALIDATION_FLAGS.has(
+                    row.validation_flag?.trim()
+                )
+            ) {
+                addError("Invalid validation_flag");
             }
 
             if (
                 !Number.isInteger(sourceRowNumber) ||
                 sourceRowNumber <= 0
             ) {
-                throw new Error(
-                    `Invalid source row number at CSV row ${csvRow}`
-                );
+                addError("Invalid source row number");
             }
 
             const dateResult = DateOnlySchema.safeParse(row.trade_date);
 
             if (!dateResult.success) {
-                throw new Error(
-                    `Invalid transaction date at CSV row ${csvRow}`
-                );
+                addError("Invalid transaction date");
             }
 
-            if (!row.source_file?.trim()) {
-                throw new Error(
-                    `Missing source file at CSV row ${csvRow}`
-                );
+            const sourceFile = row.source_file?.trim() ?? "";
+
+            if (!sourceFile) {
+                addError("Missing source file");
             }
 
-            return {
+            // Do not construct a transaction from an invalid row.
+            // Continue processing subsequent rows to collect their errors.
+            if (
+                !security ||
+                !validQuantity ||
+                !validPrice ||
+                (transactionType !== "buy" &&
+                    transactionType !== "sell") ||
+                !dateResult.success ||
+                !Number.isInteger(sourceRowNumber) ||
+                sourceRowNumber <= 0 ||
+                !sourceFile
+            ) {
+                return;
+            }
+
+            // Signed-unit and validation-flag errors also invalidate the row.
+            const rowHasErrors = errors.some(
+                error => error.rowNumber === csvRow
+            );
+
+            if (rowHasErrors) {
+                return;
+            }
+
+            adaptedTransactions.push({
                 sourceRow: csvRow,
                 transactionDate: dateResult.data,
                 securityId: security.id,
                 type: transactionType.toUpperCase() as "BUY" | "SELL",
                 quantity,
                 price,
-                sourceFile: row.source_file.trim(),
+                sourceFile,
                 sourceRowNumber,
                 isin,
                 tradeId: row.trade_id?.trim() || null,
                 orderId: row.order_id?.trim() || null,
-            };
+            });
         });
+
+        if (errors.length > 0) {
+            throw new MutualFundTransactionValidationError(errors);
+        }
+
+        return adaptedTransactions;
     }
 }

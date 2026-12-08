@@ -1515,4 +1515,92 @@ describe("Transaction CSV import", () => {
         expect(batch?.status).toBe("APPLIED");
         expect(batch?.applied_at).not.toBeNull();
     });
+
+    it("rejects the entire staging operation when multiple rows are invalid", () => {
+        const csv = [
+            mutualFundHeaders.join(","),
+            [
+                "INE000A01011",
+                "2026-10-01",
+                "invalid-type",
+                "10",
+                "2500",
+                "trade-001",
+                "order-001",
+                "zerodha-test.csv",
+                "14",
+                "10",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ].join(","),
+            [
+                "INE000A01011",
+                "2026-10-03",
+                "buy",
+                "5",
+                "0",
+                "trade-002",
+                "order-002",
+                "zerodha-test.csv",
+                "22",
+                "5",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ].join(","),
+            [
+                "INE000A01011",
+                "2026-10-04",
+                "buy",
+                "5",
+                "2550",
+                "trade-003",
+                "order-003",
+                "zerodha-test.csv",
+                "23",
+                "5",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ].join(","),
+        ].join("\n");
+
+        expect(() =>
+            importService.stageCsv(userId, portfolioId, csv)
+        ).toThrow();
+
+        expect(
+            db.prepare(`
+            SELECT id
+            FROM transaction_import_batches
+            WHERE user_id = ? AND portfolio_id = ?
+        `).all(userId, portfolioId)
+        ).toEqual([]);
+
+        expect(
+            db.prepare(`
+            SELECT id
+            FROM transaction_import_batch_items
+        `).all()
+        ).toEqual([]);
+
+        expect(
+            db.prepare(`
+            SELECT id
+            FROM transactions
+            WHERE portfolio_id = ?
+        `).all(portfolioId)
+        ).toEqual([]);
+
+        expect(
+            db.prepare(`
+            SELECT id, quantity
+            FROM holdings
+            WHERE portfolio_id = ?
+        `).all(portfolioId)
+        ).toEqual([]);
+
+        expect(
+            db.prepare(`
+            SELECT id
+            FROM transaction_imports
+            WHERE user_id = ? AND portfolio_id = ?
+        `).all(userId, portfolioId)
+        ).toEqual([]);
+    });
 });
