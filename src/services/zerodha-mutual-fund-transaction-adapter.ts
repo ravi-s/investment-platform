@@ -75,40 +75,71 @@ export class ZerodhaMutualFundTransactionAdapter {
         private readonly securityRepository: SecurityRepository
     ) { }
 
+
     adapt(csv: string): AdaptedMutualFundTransaction[] {
-        const records = parse(csv, {
-            columns: (headers: string[]) => {
-                const normalizedHeaders = headers.map(
-                    header => header.trim()
-                );
+        let records: ZerodhaMutualFundCsvRow[];
 
-                const seen = new Set<string>();
+        try {
+            records = parse(csv, {
+                columns: (headers: string[]) => {
+                    const normalizedHeaders = headers.map(
+                        header => header.trim()
+                    );
 
-                for (const header of normalizedHeaders) {
-                    if (seen.has(header)) {
-                        throw new Error(
-                            `Duplicate CSV header: ${header}`
-                        );
+                    const seen = new Set<string>();
+
+                    for (const header of normalizedHeaders) {
+                        if (seen.has(header)) {
+                            throw new MutualFundTransactionValidationError([
+                                {
+                                    rowNumber: 1,
+                                    message: `Duplicate CSV header: ${header}`,
+                                },
+                            ]);
+                        }
+
+                        seen.add(header);
                     }
 
-                    seen.add(header);
-                }
-
-                const missingHeaders = REQUIRED_HEADERS.filter(
-                    header => !seen.has(header)
-                );
-
-                if (missingHeaders.length > 0) {
-                    throw new Error(
-                        `Invalid mutual-fund report: missing required headers: ${missingHeaders.join(", ")}`
+                    const missingHeaders = REQUIRED_HEADERS.filter(
+                        header => !seen.has(header)
                     );
-                }
 
-                return normalizedHeaders;
-            },
-            skip_empty_lines: true,
-            trim: true,
-        }) as ZerodhaMutualFundCsvRow[];
+                    if (missingHeaders.length > 0) {
+                        throw new MutualFundTransactionValidationError([
+                            {
+                                rowNumber: 1,
+                                message: `Missing required headers: ${missingHeaders.join(", ")}`,
+                            },
+                        ]);
+                    }
+
+                    return normalizedHeaders;
+                },
+                skip_empty_lines: true,
+                trim: true,
+            }) as ZerodhaMutualFundCsvRow[];
+        } catch (error) {
+            // Preserve validation errors raised by the header callback.
+            if (error instanceof MutualFundTransactionValidationError) {
+                throw error;
+            }
+
+            const lineNumber =
+                typeof error === "object" &&
+                    error !== null &&
+                    "lines" in error &&
+                    typeof error.lines === "number"
+                    ? Math.max(1, error.lines)
+                    : 1;
+
+            throw new MutualFundTransactionValidationError([
+                {
+                    rowNumber: lineNumber,
+                    message: "Malformed CSV syntax",
+                },
+            ]);
+        }
 
         const adaptedTransactions: AdaptedMutualFundTransaction[] = [];
         const errors: MutualFundTransactionValidationIssue[] = [];

@@ -39,6 +39,27 @@ describe("ZerodhaMutualFundTransactionAdapter", () => {
         ].join("\n");
     }
 
+    function expectValidationError(
+        action: () => unknown,
+        expectedErrors: Array<{ rowNumber: number; message: string }>
+    ): void {
+        let caughtError: unknown;
+
+        try {
+            action();
+        } catch (error) {
+            caughtError = error;
+        }
+
+        expect(caughtError).toBeInstanceOf(
+            MutualFundTransactionValidationError
+        );
+
+        expect(
+            (caughtError as MutualFundTransactionValidationError).errors
+        ).toEqual(expectedErrors);
+    }
+
     beforeEach(() => {
         db = new Database(":memory:");
         db.pragma("foreign_keys = ON");
@@ -289,7 +310,7 @@ describe("ZerodhaMutualFundTransactionAdapter", () => {
         expect(() => adapter.adapt(csv)).toThrow(/header|format|report/i);
     });
 
-    it("rejects duplicate header names", () => {
+    it("returns a structured validation error for duplicate headers", () => {
         const headers = [...mutualFundHeaders];
         headers[1] = "isin";
 
@@ -302,7 +323,15 @@ describe("ZerodhaMutualFundTransactionAdapter", () => {
             ].join(","),
         ].join("\n");
 
-        expect(() => adapter.adapt(csv)).toThrow(/duplicate|header/i);
+        expectValidationError(
+            () => adapter.adapt(csv),
+            [
+                {
+                    rowNumber: 1,
+                    message: "Duplicate CSV header: isin",
+                },
+            ]
+        );
     });
 
     it("rejects invalid transaction dates", () => {
@@ -500,5 +529,46 @@ describe("ZerodhaMutualFundTransactionAdapter", () => {
                 }),
             ]);
         }
+    });
+    it("returns a structured validation error when a required header is missing", () => {
+        const headers = mutualFundHeaders.filter(
+            header => header !== "signed_units"
+        );
+
+        const csv = [
+            headers.join(","),
+            [
+                "INF846K01CX4", "2026-05-05", "buy", "10", "25",
+                "10001", "20001", "2019.csv", "8",
+                "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            ].join(","),
+        ].join("\n");
+
+        expectValidationError(
+            () => adapter.adapt(csv),
+            [
+                {
+                    rowNumber: 1,
+                    message: "Missing required headers: signed_units",
+                },
+            ]
+        );
+    });
+
+    it("returns a structured validation error for malformed CSV syntax", () => {
+        const csv = [
+            mutualFundHeaders.join(","),
+            '"INF846K01CX4,2026-05-05,buy,10,25,10001,20001,2019.csv,8,10,MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS',
+        ].join("\n");
+
+        expectValidationError(
+            () => adapter.adapt(csv),
+            [
+                {
+                    rowNumber: 2,
+                    message: "Malformed CSV syntax",
+                },
+            ]
+        );
     });
 });
