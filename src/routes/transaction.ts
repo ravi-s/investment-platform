@@ -8,6 +8,10 @@ import {
 } from "../services/transaction-import-service.js";
 import { authenticationGuard } from "./authentication-guard.js";
 
+import {
+    MutualFundTransactionValidationError,
+} from "../services/zerodha-mutual-fund-transaction-adapter.js";
+
 const CreateTransactionSchema = z.discriminatedUnion("type", [
     z.object({
         portfolioId: z.number().int().positive(),
@@ -524,17 +528,33 @@ export async function transactionRoutes(
                 });
             }
 
-            const result = importService.stageCsv(
-                userId,
-                portfolioId,
-                parsedBody.data.csv
-            );
+            try {
+                const result = importService.stageCsv(
+                    userId,
+                    portfolioId,
+                    parsedBody.data.csv
+                );
 
-            return reply.status(201).send({
-                batchId: result.batch.id,
-                status: result.batch.status,
-                stagedCount: result.items.length,
-            });
+                return reply.code(201).send({
+                    batchId: result.batch.id,
+                    status: result.batch.status,
+                    stagedCount: result.items.length,
+                });
+            } catch (error) {
+                if (error instanceof MutualFundTransactionValidationError) {
+                    return reply.code(400).send({
+                        error: {
+                            code: "IMPORT_VALIDATION_FAILED",
+                            message: "The uploaded report contains validation errors.",
+                            details: {
+                                errors: error.errors,
+                            },
+                        },
+                    });
+                }
+
+                throw error;
+            }
         }
     );
 

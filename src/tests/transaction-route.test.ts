@@ -38,6 +38,7 @@ type ZerodhaTestTransaction = {
     quantity: number;
     price: number;
     sourceRowNumber: number;
+    validationFlag?: string;
 };
 
 function createZerodhaCsv(transactions: ZerodhaTestTransaction[]): string {
@@ -64,7 +65,7 @@ function createZerodhaCsv(transactions: ZerodhaTestTransaction[]): string {
             "route-test.csv",
             transaction.sourceRowNumber,
             signedUnits,
-            "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
+            transaction.validationFlag ?? "MATCHED_TO_ORIGINAL_ANNUAL_EXPORTS",
         ].join(",");
     });
 
@@ -1754,6 +1755,88 @@ describe("Transaction routes", () => {
                 "SELECT COUNT(*) AS count FROM transaction_import_batch_items WHERE batch_id = ?"
             ).get(batchId)
         ).toEqual({ count: 2 });
+    });
+
+    it("returns aggregated mutual-fund validation errors when staging CSV", async () => {
+        const csv = createZerodhaCsv([
+            {
+                date: "2026-10-01",
+                type: "BUY",
+                quantity: 0,
+                price: 2500,
+                sourceRowNumber: 14,
+            },
+            {
+                date: "2026-10-05",
+                type: "BUY",
+                quantity: 5,
+                price: 2600,
+                sourceRowNumber: 22,
+                validationFlag: "INVALID_FLAG",
+            },
+        ]);
+
+        const response = await injectAuthenticated({
+            method: "POST",
+            url: `/api/portfolios/${portfolioId}/transactions/import/stage`,
+            payload: { csv },
+        });
+
+        expect(response.statusCode).toBe(400);
+
+        expect(response.json()).toEqual({
+            error: {
+                code: "IMPORT_VALIDATION_FAILED",
+                message: "The uploaded report contains validation errors.",
+                details: {
+                    errors: expect.arrayContaining([
+                        {
+                            rowNumber: 2,
+                            message: "Invalid quantity",
+                        },
+                        {
+                            rowNumber: 2,
+                            message: "Invalid signed_units",
+                        },
+                        {
+                            rowNumber: 3,
+                            message: "Invalid validation_flag",
+                        },
+                    ]),
+                },
+            },
+        });
+
+        // Validation failure must not persist any import or financial state.
+        expect(
+            db.prepare(
+                "SELECT COUNT(*) AS count FROM transaction_import_batches"
+            ).get()
+        ).toEqual({ count: 0 });
+
+        expect(
+            db.prepare(
+                "SELECT COUNT(*) AS count FROM transaction_import_batch_items"
+            ).get()
+        ).toEqual({ count: 0 });
+
+        expect(
+            db.prepare(
+                "SELECT COUNT(*) AS count FROM transactions"
+            ).get()
+        ).toEqual({ count: 0 });
+
+        expect(
+            db.prepare(
+                "SELECT COUNT(*) AS count FROM holdings"
+            ).get()
+        ).toEqual({ count: 0 });
+
+        expect(
+            db.prepare(
+                "SELECT COUNT(*) AS count FROM transaction_imports"
+            ).get()
+        ).toEqual({ count: 0 });
     });
 
 
