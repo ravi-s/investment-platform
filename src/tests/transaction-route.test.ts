@@ -137,6 +137,20 @@ describe("Transaction routes", () => {
         });
     }
 
+    function expectNoImportState() {
+        for (const table of [
+            "transaction_import_batches",
+            "transaction_import_batch_items",
+            "transactions",
+            "holdings",
+            "transaction_imports",
+        ]) {
+            expect(
+                db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()
+            ).toEqual({ count: 0 });
+        }
+    }
+
     afterEach(async () => {
         await app.close();
         db.close();
@@ -1837,6 +1851,93 @@ describe("Transaction routes", () => {
                 "SELECT COUNT(*) AS count FROM transaction_imports"
             ).get()
         ).toEqual({ count: 0 });
+    });
+
+    it("returns a structured validation error when a required header is missing", async () => {
+        const csv = ZERODHA_CSV_HEADER.split(",")
+            .filter(header => header !== "signed_units")
+            .join(",");
+
+        const response = await injectAuthenticated({
+            method: "POST",
+            url: `/api/portfolios/${portfolioId}/transactions/import/stage`,
+            payload: { csv },
+        });
+
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toEqual({
+            error: {
+                code: "IMPORT_VALIDATION_FAILED",
+                message: "The uploaded report contains validation errors.",
+                details: {
+                    errors: [{
+                        rowNumber: 1,
+                        message: "Missing required headers: signed_units",
+                    }],
+                },
+            },
+        });
+        expectNoImportState();
+    });
+
+    it("returns a structured validation error when a header is duplicated", async () => {
+        const csv = `${ZERODHA_CSV_HEADER},symbol`;
+        const response = await injectAuthenticated({
+            method: "POST",
+            url: `/api/portfolios/${portfolioId}/transactions/import/stage`,
+            payload: { csv },
+        });
+
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toEqual({
+            error: {
+                code: "IMPORT_VALIDATION_FAILED",
+                message: "The uploaded report contains validation errors.",
+                details: {
+                    errors: [{
+                        rowNumber: 1,
+                        message: "Duplicate CSV header: symbol",
+                    }],
+                },
+            },
+        });
+        expectNoImportState();
+    });
+
+    it("preserves the parser line number for malformed CSV syntax", async () => {
+        const csv = [
+            createZerodhaCsv([
+                {
+                    date: "2026-10-01",
+                    type: "BUY",
+                    quantity: 5,
+                    price: 110,
+                    sourceRowNumber: 14,
+                },
+            ]),
+            '"unterminated CSV record',
+        ].join("\n");
+
+        const response = await injectAuthenticated({
+            method: "POST",
+            url: `/api/portfolios/${portfolioId}/transactions/import/stage`,
+            payload: { csv },
+        });
+
+        expect(response.statusCode).toBe(400);
+        expect(response.json()).toEqual({
+            error: {
+                code: "IMPORT_VALIDATION_FAILED",
+                message: "The uploaded report contains validation errors.",
+                details: {
+                    errors: [{
+                        rowNumber: 3,
+                        message: "Malformed CSV syntax",
+                    }],
+                },
+            },
+        });
+        expectNoImportState();
     });
 
 
